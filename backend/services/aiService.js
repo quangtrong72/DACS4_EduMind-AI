@@ -624,7 +624,8 @@ const summarizeText = async (text) => {
     throw new Error('Tài liệu không có nội dung chữ để tóm tắt.');
   }
 
-  const truncatedText = text.slice(0, 12000);
+  const maxSummaryChars = Number(process.env.OLLAMA_SUMMARY_MAX_CHARS) || 5000;
+  const truncatedText = text.slice(0, maxSummaryChars);
 
   const prompt = `Bạn là chuyên gia sư phạm và Trợ lý AI giáo dục. Dưới đây là nội dung bài giảng/tài liệu học tập:
 
@@ -641,7 +642,7 @@ NHIỆM VỤ: Tóm tắt nội dung trên thành tài liệu ôn tập khoa họ
 
 BẮT ĐẦU TÓM TẮT:`;
 
-  return await callOllama(prompt, { temperature: 0.5, num_predict: 2048 });
+  return await callOllama(prompt, { temperature: 0.5, num_predict: 1200 });
 };
 
 /**

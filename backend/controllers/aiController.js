@@ -12,6 +12,17 @@ const initSse = (res) => {
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  res.write(': connected\n\n');
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) {
+      res.write(': ping\n\n');
+    } else {
+      clearInterval(heartbeat);
+    }
+  }, 8000);
+  const stopHeartbeat = () => clearInterval(heartbeat);
+  res.on('close', stopHeartbeat);
+  res.on('finish', stopHeartbeat);
 };
 
 const writeSseEvent = (res, payload) => {

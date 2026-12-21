@@ -23,6 +23,18 @@ const initSse = (res) => {
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no');
   if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  // Gửi keep-alive mỗi 8s để Cloudflare Tunnel / Nginx không ngắt kết nối khi CPU đang prefill prompt
+  res.write(': connected\n\n');
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) {
+      res.write(': ping\n\n');
+    } else {
+      clearInterval(heartbeat);
+    }
+  }, 8000);
+  const stopHeartbeat = () => clearInterval(heartbeat);
+  res.on('close', stopHeartbeat);
+  res.on('finish', stopHeartbeat);
 };
 
 const writeSseEvent = (res, payload) => {
@@ -989,7 +1001,8 @@ const summarizeDocumentStream = async (req, res, next) => {
     }
 
     initSse(res);
-    const truncatedText = text.slice(0, 12000);
+    const maxSummaryChars = Number(process.env.OLLAMA_SUMMARY_MAX_CHARS) || 5000;
+    const truncatedText = text.slice(0, maxSummaryChars);
     const prompt = `Bạn là chuyên gia sư phạm và Trợ lý AI giáo dục. Dưới đây là nội dung bài giảng/tài liệu học tập:
 
 --- BẮT ĐẦU TÀI LIỆU ---
@@ -1007,7 +1020,7 @@ BẮT ĐẦU TÓM TẮT:`;
 
     const summary = await streamDirectOllama(
       prompt,
-      { temperature: 0.5, num_predict: 2048 },
+      { temperature: 0.5, num_predict: 1200 },
       (token) => writeSseEvent(res, { token })
     );
 
