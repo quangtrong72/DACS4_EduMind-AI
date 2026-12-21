@@ -21,14 +21,25 @@ const JSZip = require('jszip');
 require('dotenv').config();
 
 // ============================================================
-// CẤU HÌNH OLLAMA
+// CẤU HÌNH AI PROVIDER (ollama | groq | gemini)
 // ============================================================
+const AI_PROVIDER = (process.env.AI_PROVIDER || 'ollama').trim().toLowerCase();
 const OLLAMA_BASE_URL = process.env.OLLAMA_URL || 'http://localhost:11434';
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL || 'qwen2.5:3b';
 const OLLAMA_EMBEDDING_MODEL = process.env.OLLAMA_EMBEDDING_MODEL || 'nomic-embed-text';
+const GROQ_API_KEY = (process.env.GROQ_API_KEY || '').trim();
+const GROQ_MODEL = (process.env.GROQ_MODEL || 'llama-3.3-70b-versatile').trim();
+const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
+const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.0-flash').trim();
 const AI_SERVICE_URL = (process.env.AI_SERVICE_URL || '').replace(/\/+$/, '');
 const OLLAMA_TIMEOUT_MS = Math.max(300000, parseInt(process.env.OLLAMA_TIMEOUT_MS || '300000', 10)); // tối thiểu 5 phút cho CPU local
 const AI_SERVICE_TIMEOUT_MS = parseInt(process.env.AI_SERVICE_TIMEOUT_MS || '600000', 10);
+
+const getActiveModelName = () => {
+  if (AI_PROVIDER === 'groq') return GROQ_MODEL;
+  if (AI_PROVIDER === 'gemini') return GEMINI_MODEL;
+  return OLLAMA_MODEL;
+};
 
 const requestAiService = (endpoint, payload) => new Promise((resolve, reject) => {
   if (!AI_SERVICE_URL) {
@@ -78,15 +89,274 @@ const requestAiService = (endpoint, payload) => new Promise((resolve, reject) =>
 });
 
 // ============================================================
-// HÀM GỌI OLLAMA API (không dùng thư viện ngoài)
+// CLOUD LLM PROVIDERS (GROQ & GEMINI - TỐI ƯU 0% CPU CHO VPS)
+// ============================================================
+const callGroq = (prompt, options = {}) => new Promise((resolve, reject) => {
+  if (!GROQ_API_KEY) {
+    reject(new Error('Chưa cấu hình GROQ_API_KEY trong backend/.env.'));
+    return;
+  }
+  const body = {
+    model: GROQ_MODEL,
+    messages: [{ role: 'user', content: prompt }],
+    temperature: options.temperature ?? 0.6,
+    max_tokens: options.num_predict ?? 2048,
+    stream: false,
+  };
+  if (options.format === 'json') {
+    body.response_format = { type: 'json_object' };
+  }
+  const payload = JSON.stringify(body);
+  const req = https.request({
+    hostname: 'api.groq.com',
+    port: 443,
+    path: '/openai/v1/chat/completions',
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${GROQ_API_KEY}`,
+      'Content-Length': Buffer.byteLength(payload),
+    },
+  }, (res) => {
+    let data = '';
+    res.on('data', (chunk) => { data += chunk; });
+    res.on('end', () => {
+      try {
+        const parsed = JSON.parse(data);
+        if (res.statusCode < 200 || res.statusCode >= 300 || parsed.error) {
+          reject(new Error(`Groq API lỗi: ${parsed.error?.message || `HTTP ${res.statusCode}`}`));
+          return;
+        }
+        const text = parsed.choices?.[0]?.message?.content || '';
+        resolve(text.trim());
+      } catch (err) {
+        reject(new Error(`Không thể phân tích phản hồi Groq: ${err.message}`));
+      }
+    });
+  });
+  req.setTimeout(90000, () => {
+    req.destroy();
+    reject(new Error('Groq API timeout sau 90s.'));
+  });
+  req.on('error', (err) => reject(new Error(`Lỗi kết nối Groq API: ${err.message}`)));
+  req.write(payload);
+  req.end();
+});
+
+const streamGroq = (prompt, options = {}, onToken = () => {}) => new Promise((resolve, reject) => {
+  if (!GROQ_API_KEY) {
+    reject(new Error('Chưa cấu hình GROQ_API_KEY trong backend/.env.'));
+    return;
+  }
+  const payload = JSON.stringify({
+    model: GROQ_MODEL,
+    messages: [{ role: 'user', content: prompt }],
+    temperature: options.temperature ?? 0.6,
+    max_tokens: options.num_predict ?? 2048,
+    stream: true,
+  });
+
+  let fullText = '';
+  let buffer = '';
+  let settled = false;
+  const finish = (err, text) => {
+    if (settled) return;
+    settled = true;
+    if (err) reject(err);
+    else resolve(text);
+  };
+
+  const req = https.request({
+    hostname: 'api.groq.com',
+    port: 443,
+    path: '/openai/v1/chat/completions',
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${GROQ_API_KEY}`,
+      'Content-Length': Buffer.byteLength(payload),
+    },
+  }, (res) => {
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      let errBody = '';
+      res.on('data', (c) => { errBody += c.toString(); });
+      res.on('end', () => finish(new Error(`Groq stream HTTP ${res.statusCode}: ${errBody.slice(0, 200)}`)));
+      return;
+    }
+
+    res.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const raw = trimmed.slice(5).trim();
+        if (!raw || raw === '[DONE]') continue;
+        try {
+          const parsed = JSON.parse(raw);
+          const token = parsed.choices?.[0]?.delta?.content;
+          if (typeof token === 'string' && token.length > 0) {
+            fullText += token;
+            onToken(token);
+          }
+        } catch {}
+      }
+    });
+
+    res.on('end', () => finish(null, fullText.trim()));
+  });
+
+  req.setTimeout(90000, () => {
+    req.destroy();
+    finish(new Error('Groq stream timeout sau 90s.'));
+  });
+  req.on('error', (err) => finish(new Error(`Lỗi kết nối Groq stream: ${err.message}`)));
+  req.write(payload);
+  req.end();
+});
+
+const callGemini = (prompt, options = {}) => new Promise((resolve, reject) => {
+  if (!GEMINI_API_KEY) {
+    reject(new Error('Chưa cấu hình GEMINI_API_KEY trong backend/.env.'));
+    return;
+  }
+  const generationConfig = {
+    temperature: options.temperature ?? 0.6,
+    maxOutputTokens: options.num_predict ?? 2048,
+  };
+  if (options.format === 'json') {
+    generationConfig.responseMimeType = 'application/json';
+  }
+  const payload = JSON.stringify({
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig,
+  });
+
+  const req = https.request({
+    hostname: 'generativelanguage.googleapis.com',
+    port: 443,
+    path: `/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`,
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(payload),
+    },
+  }, (res) => {
+    let data = '';
+    res.on('data', (chunk) => { data += chunk; });
+    res.on('end', () => {
+      try {
+        const parsed = JSON.parse(data);
+        if (res.statusCode < 200 || res.statusCode >= 300 || parsed.error) {
+          reject(new Error(`Gemini API lỗi: ${parsed.error?.message || `HTTP ${res.statusCode}`}`));
+          return;
+        }
+        const parts = parsed.candidates?.[0]?.content?.parts || [];
+        const text = parts.map((p) => p.text || '').join('');
+        resolve(text.trim());
+      } catch (err) {
+        reject(new Error(`Không thể phân tích phản hồi Gemini: ${err.message}`));
+      }
+    });
+  });
+
+  req.setTimeout(90000, () => {
+    req.destroy();
+    reject(new Error('Gemini API timeout sau 90s.'));
+  });
+  req.on('error', (err) => reject(new Error(`Lỗi kết nối Gemini API: ${err.message}`)));
+  req.write(payload);
+  req.end();
+});
+
+const streamGemini = (prompt, options = {}, onToken = () => {}) => new Promise((resolve, reject) => {
+  if (!GEMINI_API_KEY) {
+    reject(new Error('Chưa cấu hình GEMINI_API_KEY trong backend/.env.'));
+    return;
+  }
+  const payload = JSON.stringify({
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: {
+      temperature: options.temperature ?? 0.6,
+      maxOutputTokens: options.num_predict ?? 2048,
+    },
+  });
+
+  let fullText = '';
+  let buffer = '';
+  let settled = false;
+  const finish = (err, text) => {
+    if (settled) return;
+    settled = true;
+    if (err) reject(err);
+    else resolve(text);
+  };
+
+  const req = https.request({
+    hostname: 'generativelanguage.googleapis.com',
+    port: 443,
+    path: `/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(GEMINI_API_KEY)}`,
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(payload),
+    },
+  }, (res) => {
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      let errBody = '';
+      res.on('data', (c) => { errBody += c.toString(); });
+      res.on('end', () => finish(new Error(`Gemini stream HTTP ${res.statusCode}: ${errBody.slice(0, 200)}`)));
+      return;
+    }
+
+    res.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) continue;
+        const raw = trimmed.slice(5).trim();
+        if (!raw) continue;
+        try {
+          const parsed = JSON.parse(raw);
+          const parts = parsed.candidates?.[0]?.content?.parts || [];
+          const token = parts.map((p) => p.text || '').join('');
+          if (token) {
+            fullText += token;
+            onToken(token);
+          }
+        } catch {}
+      }
+    });
+
+    res.on('end', () => finish(null, fullText.trim()));
+  });
+
+  req.setTimeout(90000, () => {
+    req.destroy();
+    finish(new Error('Gemini stream timeout sau 90s.'));
+  });
+  req.on('error', (err) => finish(new Error(`Lỗi kết nối Gemini stream: ${err.message}`)));
+  req.write(payload);
+  req.end();
+});
+
+// ============================================================
+// HÀM GỌI OLLAMA / HYBRID LLM API
 // ============================================================
 /**
- * Gọi Ollama API /api/generate để sinh văn bản
+ * Gọi LLM (Ollama local mặc định, hoặc Groq / Gemini nếu cấu hình AI_PROVIDER)
  * @param {string} prompt - Nội dung prompt
  * @param {object} options - Tùy chọn thêm (temperature, top_p, ...)
  * @returns {Promise<string>} - Văn bản được sinh ra
  */
-const callDirectOllama = (prompt, options = {}) => new Promise((resolve, reject) => {
+const callDirectOllama = (prompt, options = {}) => {
+  if (AI_PROVIDER === 'groq') return callGroq(prompt, options);
+  if (AI_PROVIDER === 'gemini') return callGemini(prompt, options);
+
+  return new Promise((resolve, reject) => {
   const requestBody = {
     model: OLLAMA_MODEL,
     prompt: prompt,
@@ -161,8 +431,13 @@ const callDirectOllama = (prompt, options = {}) => new Promise((resolve, reject)
     req.write(payload);
     req.end();
   });
+};
 
-const streamDirectOllama = (prompt, options = {}, onToken = () => {}) => new Promise((resolve, reject) => {
+const streamDirectOllama = (prompt, options = {}, onToken = () => {}) => {
+  if (AI_PROVIDER === 'groq') return streamGroq(prompt, options, onToken);
+  if (AI_PROVIDER === 'gemini') return streamGemini(prompt, options, onToken);
+
+  return new Promise((resolve, reject) => {
   const requestBody = {
     model: OLLAMA_MODEL,
     prompt: prompt,
@@ -260,9 +535,13 @@ const streamDirectOllama = (prompt, options = {}, onToken = () => {}) => new Pro
 
   req.write(payload);
   req.end();
-});
+  });
+};
 
 const callOllama = async (prompt, options = {}) => {
+  if (AI_PROVIDER === 'groq' || AI_PROVIDER === 'gemini') {
+    return callDirectOllama(prompt, options);
+  }
   if (AI_SERVICE_URL) {
     try {
       const result = await requestAiService('/generate', { prompt, options });
@@ -277,9 +556,23 @@ const callOllama = async (prompt, options = {}) => {
 };
 
 /**
- * Kiểm tra Ollama có đang chạy và model có sẵn không
+ * Kiểm tra trạng thái hoạt động của LLM Provider (Ollama local hoặc Groq / Gemini Cloud)
  */
 const checkOllamaHealth = () => {
+  if (AI_PROVIDER === 'groq') {
+    return Promise.resolve({
+      running: Boolean(GROQ_API_KEY),
+      provider: 'groq',
+      models: GROQ_API_KEY ? [GROQ_MODEL] : [],
+    });
+  }
+  if (AI_PROVIDER === 'gemini') {
+    return Promise.resolve({
+      running: Boolean(GEMINI_API_KEY),
+      provider: 'gemini',
+      models: GEMINI_API_KEY ? [GEMINI_MODEL] : [],
+    });
+  }
   return new Promise((resolve) => {
     const urlObj = new URL(`${OLLAMA_BASE_URL}/api/tags`);
     const lib = urlObj.protocol === 'https:' ? https : http;
@@ -310,15 +603,15 @@ const checkOllamaHealth = () => {
 };
 
 const checkAiHealth = () => {
-  if (!AI_SERVICE_URL) {
+  if (AI_PROVIDER === 'groq' || AI_PROVIDER === 'gemini' || !AI_SERVICE_URL) {
     return checkOllamaHealth().then((health) => ({
       ...health,
       aiServiceEnabled: false,
       aiServiceRunning: false,
       aiServiceReady: false,
-      aiServiceStatus: 'not_configured',
+      aiServiceStatus: AI_PROVIDER === 'ollama' ? 'not_configured' : `cloud_${AI_PROVIDER}`,
       ollamaRunning: health.running,
-      answerMode: 'ollama',
+      answerMode: AI_PROVIDER,
       qaCheckpointAvailable: false,
       embeddingModelLoaded: false,
     }));
@@ -1134,7 +1427,8 @@ module.exports = {
   createEmbedding,
   createEmbeddings,
   ocrPDF,
-  OLLAMA_MODEL,
+  AI_PROVIDER,
+  OLLAMA_MODEL: getActiveModelName(),
   OLLAMA_BASE_URL,
   OLLAMA_EMBEDDING_MODEL,
   AI_SERVICE_URL,
