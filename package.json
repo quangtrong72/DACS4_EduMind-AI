@@ -1,0 +1,14 @@
+{
+    "name": "studyai-workspace",
+    "version": "1.0.0",
+    "private": true,
+    "description": "Chạy đồng thời StudyAI Backend (Server) và Frontend (Client) trên cùng một máy",
+    "scripts": {
+        "dev": "node scripts/dev.js",
+        "start": "node scripts/dev.js",
+        "server": "npm --prefix backend start",
+        "client": "npm --prefix frontend run dev",
+        "seed": "npm --prefix backend run seed",
+        "build": "npm --prefix frontend run build"
+    }
+}

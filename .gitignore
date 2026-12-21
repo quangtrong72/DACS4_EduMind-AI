@@ -5,12 +5,20 @@ node_modules/
 __pycache__/
 *.py[cod]
 ai_service/checkpoints/
+!ai_service/checkpoints/studyai-xlm-roberta-viqa/
+ai_service/checkpoints/studyai-xlm-roberta-viqa/*
+!ai_service/checkpoints/studyai-xlm-roberta-viqa/training_metadata.json
+!ai_service/checkpoints/studyai-xlm-roberta-viqa/evaluation.json
 ai_service/models/tessdata/*.traineddata
 ai_service/dataset/external/
 ai_service/dataset/processed/
 ai_service/training_runs.jsonl
 .pnp
 .pnp.js
+
+# Uploaded user files (keep directory structure only)
+backend/uploads/*
+!backend/uploads/.gitkeep
 
 # Environment variables
 .env

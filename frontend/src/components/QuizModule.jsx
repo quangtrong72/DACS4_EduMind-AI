@@ -20,9 +20,13 @@ import {
   Eye,
   Check,
   Calendar,
-  Trash2
+  Trash2,
+  Plus,
+  Download,
+  Printer
 } from 'lucide-react';
 import documentService from '../services/documentService';
+import { downloadMarkdown, exportMarkdownToPdf, formatQuizToMarkdown } from '../utils/exportUtils';
 
 export default function QuizModule({
   subject,
@@ -34,7 +38,10 @@ export default function QuizModule({
   const [activeSubTab, setActiveSubTab] = useState('quiz');
 
   // Quiz State
+  const [quizCount, setQuizCount] = useState(5);
+  const [quizLanguage, setQuizLanguage] = useState('vi'); // 'vi' | 'en'
   const [loadingQuiz, setLoadingQuiz] = useState(false);
+  const [addingMoreQuiz, setAddingMoreQuiz] = useState(false);
   const [quizError, setQuizError] = useState('');
   const [quizList, setQuizList] = useState([]);
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -55,6 +62,9 @@ export default function QuizModule({
   const [loadingFlashcards, setLoadingFlashcards] = useState(false);
   const [flashcardError, setFlashcardError] = useState('');
   const [flashcards, setFlashcards] = useState([]);
+  const [savedFlashcardSets, setSavedFlashcardSets] = useState([]);
+  const [activeFlashcardSetId, setActiveFlashcardSetId] = useState(null);
+  const [deletingSetId, setDeletingSetId] = useState(null);
   const [currentCardIndex, setCurrentCardIndex] = useState(0);
   const [isFlipped, setIsFlipped] = useState(false);
   const [masteredCards, setMasteredCards] = useState({}); // { [index]: true }
@@ -85,8 +95,29 @@ export default function QuizModule({
     }
   };
 
+  const loadSavedFlashcards = async (autoSelectFirst = false) => {
+    try {
+      const response = await documentService.getFlashcardSets(subject.id);
+      const sets = response.data || [];
+      setSavedFlashcardSets(sets);
+      if (autoSelectFirst && sets.length > 0 && Array.isArray(sets[0].cards)) {
+        setFlashcards(sets[0].cards);
+        setActiveFlashcardSetId(sets[0].id);
+        setCurrentCardIndex(0);
+        setIsFlipped(false);
+        setMasteredCards({});
+      } else if (autoSelectFirst && sets.length === 0) {
+        setFlashcards([]);
+        setActiveFlashcardSetId(null);
+      }
+    } catch (error) {
+      setSavedFlashcardSets([]);
+    }
+  };
+
   useEffect(() => {
     loadHistory();
+    loadSavedFlashcards(true);
   }, [subject.id]);
 
   const saveQuizAttempt = async () => {
@@ -116,7 +147,7 @@ export default function QuizModule({
     }
   };
 
-  // Sinh bài trắc nghiệm
+  // Sinh bài trắc nghiệm (5 / 10 / 20 câu không trùng lặp)
   const handleGenerateQuiz = async () => {
     if (!currentDoc) {
       setQuizError('Vui lòng chọn một tài liệu để tạo bài trắc nghiệm.');
@@ -131,11 +162,15 @@ export default function QuizModule({
       setSelectedAnswers({});
       setCurrentIndex(0);
 
-      const res = await documentService.generateQuiz(currentDoc.id);
+      const res = await documentService.generateQuiz(currentDoc.id, {
+        count: quizCount,
+        language: quizLanguage,
+        excludeQuestions: quizList.map((q) => q.question).filter(Boolean),
+      });
       if (res && res.data && Array.isArray(res.data.quiz)) {
         setQuizList(res.data.quiz);
         setQuizId(res.data.quiz_id);
-        if (showToast) showToast('Đã tạo thành công 5 câu hỏi ôn tập!');
+        if (showToast) showToast(`Đã tạo thành công ${res.data.quiz.length} câu hỏi ôn tập mới!`);
       } else {
         throw new Error('Dữ liệu bài trắc nghiệm không hợp lệ.');
       }
@@ -145,6 +180,42 @@ export default function QuizModule({
       if (showToast) showToast(err.message || 'Lỗi khi tạo câu hỏi trắc nghiệm.', 'error');
     } finally {
       setLoadingQuiz(false);
+    }
+  };
+
+  // Tạo thêm 5 câu hỏi mới nối vào bộ câu hỏi hiện tại
+  const handleAddMoreQuiz = async () => {
+    if (!currentDoc || !quizId) return;
+    try {
+      setAddingMoreQuiz(true);
+      setQuizError('');
+      const res = await documentService.generateQuiz(currentDoc.id, {
+        count: 5,
+        language: quizLanguage,
+        excludeQuestions: quizList.map((q) => q.question).filter(Boolean),
+        appendToQuizId: quizId,
+      });
+      if (res && res.data && Array.isArray(res.data.quiz)) {
+        const added = res.data.added_count ?? Math.max(0, res.data.quiz.length - quizList.length);
+        setQuizList(res.data.quiz);
+        if (isFinished) {
+          setIsFinished(false);
+          setCurrentIndex(quizList.length);
+        }
+        if (showToast) {
+          showToast(
+            added > 0
+              ? `Đã thêm ${added} câu hỏi mới (tổng ${res.data.quiz.length} câu)!`
+              : 'AI chưa tìm thêm được câu hỏi mới khác biệt từ tài liệu này.'
+          );
+        }
+      }
+    } catch (err) {
+      console.error('Lỗi khi tạo thêm câu hỏi:', err);
+      setQuizError(err.message || 'Không thể tạo thêm câu hỏi mới.');
+      if (showToast) showToast(err.message || 'Lỗi khi tạo thêm câu hỏi mới.', 'error');
+    } finally {
+      setAddingMoreQuiz(false);
     }
   };
 
@@ -165,7 +236,9 @@ export default function QuizModule({
       const res = await documentService.generateFlashcards(currentDoc.id);
       if (res && res.data && Array.isArray(res.data.flashcards)) {
         setFlashcards(res.data.flashcards);
-        if (showToast) showToast('Đã tạo thành công bộ thẻ Flashcard!');
+        setActiveFlashcardSetId(res.data.set_id || null);
+        await loadSavedFlashcards(false);
+        if (showToast) showToast('Đã tạo và lưu bộ thẻ Flashcard thành công!');
       } else {
         throw new Error('Dữ liệu thẻ ghi nhớ không hợp lệ.');
       }
@@ -175,6 +248,40 @@ export default function QuizModule({
       if (showToast) showToast(err.message || 'Lỗi khi tạo thẻ ghi nhớ.', 'error');
     } finally {
       setLoadingFlashcards(false);
+    }
+  };
+
+  const handleOpenSavedFlashcardSet = (setItem) => {
+    if (!Array.isArray(setItem?.cards)) return;
+    setFlashcards(setItem.cards);
+    setActiveFlashcardSetId(setItem.id);
+    setCurrentCardIndex(0);
+    setIsFlipped(false);
+    setMasteredCards({});
+    setFlashcardError('');
+  };
+
+  const handleDeleteFlashcardSet = async (setItem, e) => {
+    e.stopPropagation();
+    if (!window.confirm(`Xóa bộ thẻ "${setItem.title}"?`)) return;
+    try {
+      setDeletingSetId(setItem.id);
+      await documentService.deleteFlashcardSet(setItem.id);
+      const remaining = savedFlashcardSets.filter((item) => item.id !== setItem.id);
+      setSavedFlashcardSets(remaining);
+      if (activeFlashcardSetId === setItem.id) {
+        if (remaining.length > 0 && Array.isArray(remaining[0].cards)) {
+          handleOpenSavedFlashcardSet(remaining[0]);
+        } else {
+          setFlashcards([]);
+          setActiveFlashcardSetId(null);
+        }
+      }
+      showToast?.('Đã xóa bộ thẻ Flashcard.');
+    } catch (err) {
+      showToast?.(err.message || 'Không thể xóa bộ thẻ Flashcard.', 'error');
+    } finally {
+      setDeletingSetId(null);
     }
   };
 
@@ -359,20 +466,123 @@ export default function QuizModule({
             </div>
           </div>
 
-          <div>
+          <div className="flex flex-wrap items-center gap-2">
             {activeSubTab === 'quiz' && (
-              <button
-                onClick={handleGenerateQuiz}
-                disabled={loadingQuiz || !currentDoc}
-                className="inline-flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white text-xs font-semibold rounded-xl shadow-sm transition-all disabled:opacity-50"
-              >
-                {loadingQuiz ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Sparkles className="w-4 h-4" />
+              <>
+                {/* Chọn số lượng câu hỏi: 5 / 10 / 20 */}
+                <div className="inline-flex items-center p-1 bg-white border border-slate-200 rounded-xl gap-0.5 shadow-xs">
+                  {[5, 10, 20].map((num) => (
+                    <button
+                      key={num}
+                      type="button"
+                      disabled={loadingQuiz || addingMoreQuiz}
+                      onClick={() => setQuizCount(num)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all ${
+                        quizCount === num
+                          ? 'bg-indigo-600 text-white shadow-xs'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      {num} câu
+                    </button>
+                  ))}
+                </div>
+
+                {/* Chọn ngôn ngữ đề thi: Tiếng Việt / Tiếng Anh */}
+                <div className="inline-flex items-center p-0.5 bg-white border border-slate-200 rounded-xl shadow-xs">
+                  {[
+                    { code: 'vi', label: 'Tiếng Việt' },
+                    { code: 'en', label: 'Tiếng Anh' },
+                  ].map((lang) => (
+                    <button
+                      key={lang.code}
+                      type="button"
+                      disabled={loadingQuiz || addingMoreQuiz}
+                      onClick={() => setQuizLanguage(lang.code)}
+                      className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap ${
+                        quizLanguage === lang.code
+                          ? 'bg-indigo-600 text-white shadow-xs'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      {lang.label}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  onClick={handleGenerateQuiz}
+                  disabled={loadingQuiz || addingMoreQuiz || !currentDoc}
+                  className="inline-flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white text-xs font-semibold rounded-xl shadow-sm transition-all disabled:opacity-50"
+                >
+                  {loadingQuiz ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-4 h-4" />
+                  )}
+                  <span>
+                    {loadingQuiz
+                      ? `Đang soạn ${quizCount} câu...`
+                      : `Tạo ${quizCount} câu trắc nghiệm mới`}
+                  </span>
+                </button>
+
+                {quizList.length > 0 && quizId && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleAddMoreQuiz}
+                      disabled={loadingQuiz || addingMoreQuiz || !currentDoc}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-xl shadow-sm transition-all disabled:opacity-50"
+                    >
+                      {addingMoreQuiz ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Plus className="w-4 h-4" />
+                      )}
+                      <span>{addingMoreQuiz ? 'Đang tạo thêm...' : 'Tạo thêm 5 câu mới'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const md = formatQuizToMarkdown(
+                          quizList,
+                          `Đề trắc nghiệm - ${currentDoc?.file_name || subject?.name}`,
+                          subject?.name
+                        );
+                        downloadMarkdown(`Quiz_${currentDoc?.file_name || subject?.code}`, md);
+                      }}
+                      title="Xuất bộ đề Markdown (.md)"
+                      className="inline-flex items-center gap-1 px-2.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold rounded-xl transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span className="hidden xl:inline">Xuất .md</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const md = formatQuizToMarkdown(
+                          quizList,
+                          `Đề trắc nghiệm - ${currentDoc?.file_name || subject?.name}`,
+                          subject?.name
+                        );
+                        exportMarkdownToPdf(
+                          `Đề trắc nghiệm: ${currentDoc?.file_name || subject?.name}`,
+                          md,
+                          subject?.name ? `Môn học: ${subject.name}` : ''
+                        );
+                      }}
+                      title="Xuất / In bộ đề PDF"
+                      className="inline-flex items-center gap-1 px-2.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold rounded-xl transition-colors"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span className="hidden xl:inline">Xuất PDF</span>
+                    </button>
+                  </>
                 )}
-                <span>{loadingQuiz ? 'Đang soạn đề...' : 'Tạo 5 câu trắc nghiệm mới'}</span>
-              </button>
+              </>
             )}
 
             {activeSubTab === 'flashcard' && (
@@ -412,10 +622,12 @@ export default function QuizModule({
                 <Loader2 className="w-8 h-8 animate-spin" />
               </div>
               <h4 className="text-base font-bold text-slate-800 mb-1">
-                AI local đang phân tích bài học và soạn 5 câu hỏi...
+                AI local đang phân tích bài học và soạn {quizCount} câu hỏi khác nhau...
               </h4>
               <p className="text-xs text-slate-400 max-w-sm">
-                Quá trình này chỉ mất từ 3-5 giây.
+                {quizCount >= 10
+                  ? 'Đề nhiều câu hỏi được chia nhỏ theo từng đợt để tránh trùng lặp, có thể mất 20–90 giây trên CPU.'
+                  : 'Quá trình này thường mất từ 5–20 giây tùy cấu hình máy.'}
               </p>
             </div>
           )}
@@ -666,7 +878,60 @@ export default function QuizModule({
 
       {/* ================= SUB-TAB: THẺ GHI NHỚ (FLASHCARDS) ================= */}
       {activeSubTab === 'flashcard' && (
-        <div className="max-w-2xl mx-auto">
+        <div className="max-w-3xl mx-auto space-y-6">
+          {/* Danh sách bộ Flashcard đã lưu */}
+          {savedFlashcardSets.length > 0 && (
+            <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4">
+              <div className="flex items-center justify-between mb-2.5">
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-indigo-600" />
+                  Bộ Flashcard đã lưu ({savedFlashcardSets.length})
+                </span>
+                <span className="text-[11px] text-slate-400">
+                  Tự động lưu vào PostgreSQL • F5 không bị mất
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-40 overflow-y-auto pr-1">
+                {savedFlashcardSets.map((setItem) => {
+                  const isActive = activeFlashcardSetId === setItem.id;
+                  const cardCount = Array.isArray(setItem.cards) ? setItem.cards.length : 0;
+                  return (
+                    <div
+                      key={setItem.id}
+                      onClick={() => handleOpenSavedFlashcardSet(setItem)}
+                      className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border cursor-pointer transition-all ${
+                        isActive
+                          ? 'bg-indigo-50 border-indigo-300 shadow-xs'
+                          : 'bg-white border-slate-200 hover:border-indigo-200'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-800 truncate" title={setItem.title}>
+                          {setItem.title}
+                        </div>
+                        <div className="text-[10px] text-slate-500 mt-0.5">
+                          {cardCount} thẻ · {new Date(setItem.created_at).toLocaleDateString('vi-VN')}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={deletingSetId === setItem.id}
+                        onClick={(e) => handleDeleteFlashcardSet(setItem, e)}
+                        title="Xóa bộ thẻ"
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0 disabled:opacity-40"
+                      >
+                        {deletingSetId === setItem.id ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
           {flashcardError && (
             <div className="mb-6 p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start gap-2.5">
               <AlertCircle className="w-5 h-5 text-rose-600 flex-shrink-0 mt-0.5" />

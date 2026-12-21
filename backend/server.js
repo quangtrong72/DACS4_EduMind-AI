@@ -10,6 +10,9 @@ const authRoutes = require('./routes/authRoutes');
 const aiRoutes = require('./routes/aiRoutes');
 const dashboardRoutes = require('./routes/dashboardRoutes');
 const noteRoutes = require('./routes/noteRoutes');
+const adminRoutes = require('./routes/adminRoutes');
+const notificationRoutes = require('./routes/notificationRoutes');
+const libraryRoutes = require('./routes/libraryRoutes');
 const errorHandler = require('./middlewares/errorHandler');
 const {
   checkAiHealth,
@@ -47,7 +50,7 @@ app.get('/api/health/ai', async (req, res) => {
     const { ollamaRunning: running, models } = health;
     const modelLoaded = models.some((m) => m.startsWith(OLLAMA_MODEL.split(':')[0]));
 
-    res.status(health.aiServiceEnabled ? (health.aiServiceReady ? 200 : 503) : (running ? 200 : 503)).json({
+    res.status(health.aiServiceReady || running ? 200 : 503).json({
       ollama_running: running,
       ollama_url: OLLAMA_BASE_URL,
       configured_model: OLLAMA_MODEL,
@@ -81,6 +84,9 @@ app.use('/api/documents', documentRoutes);
 app.use('/api/ai', aiRoutes);
 app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/notes', noteRoutes);
+app.use('/api/admin', adminRoutes);
+app.use('/api/notifications', notificationRoutes);
+app.use('/api/library', libraryRoutes);
 
 // 404 Route Handler
 app.use((req, res, next) => {

@@ -1,0 +1,31 @@
+{
+  "base_model": "deepset/xlm-roberta-base-squad2",
+  "fine_tuned_checkpoint": "D:\\DACS4\\StudyAI\\ai_service\\checkpoints\\studyai-xlm-roberta-viqa",
+  "dataset_license": "project-held-out: CC-BY-4.0; XQuAD: CC-BY-SA-4.0",
+  "results": {
+    "project_held_out_test": {
+      "base": {
+        "count": 10,
+        "exact_match": 0.5,
+        "token_f1": 0.7
+      },
+      "fine_tuned": {
+        "count": 10,
+        "exact_match": 0.5,
+        "token_f1": 0.7452380952380953
+      }
+    },
+    "xquad_vi_external_test": {
+      "base": {
+        "count": 50,
+        "exact_match": 0.66,
+        "token_f1": 0.6847126436781609
+      },
+      "fine_tuned": {
+        "count": 50,
+        "exact_match": 0.5,
+        "token_f1": 0.6163793103448275
+      }
+    }
+  }
+}

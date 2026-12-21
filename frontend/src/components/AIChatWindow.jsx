@@ -13,6 +13,7 @@ import {
   ChevronDown
 } from 'lucide-react';
 import documentService from '../services/documentService';
+import { streamSsePost } from '../services/streamClient';
 
 export default function AIChatWindow({
   subject,
@@ -123,33 +124,76 @@ export default function AIChatWindow({
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     };
 
-    setMessages((prev) => [...prev, userMsg]);
+    const aiMsgId = `ai-${Date.now()}`;
+    const aiPlaceholder = {
+      id: aiMsgId,
+      sender: 'ai',
+      text: '',
+      sources: [],
+      streaming: true,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+    };
+
+    setMessages((prev) => [...prev, userMsg, aiPlaceholder]);
     setInputQuery('');
     setLoading(true);
 
     try {
-      const res = await documentService.chat(currentDoc.id, query);
-      const aiReply = res.data?.answer || 'Không nhận được phản hồi từ AI.';
-
-      const aiMsg = {
-        id: `ai-${Date.now()}`,
-        sender: 'ai',
-        text: aiReply,
-        sources: res.data?.sources || [],
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      };
-
-      setMessages((prev) => [...prev, aiMsg]);
+      let receivedStreamText = '';
+      try {
+        await streamSsePost(
+          `/documents/${currentDoc.id}/chat/stream`,
+          { question: query },
+          {
+            onToken: (_token, fullText) => {
+              receivedStreamText = fullText;
+              setMessages((prev) =>
+                prev.map((m) => (m.id === aiMsgId ? { ...m, text: fullText } : m))
+              );
+            },
+            onEvent: (evt) => {
+              if (Array.isArray(evt.sources)) {
+                setMessages((prev) =>
+                  prev.map((m) => (m.id === aiMsgId ? { ...m, sources: evt.sources } : m))
+                );
+              }
+            },
+          }
+        );
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === aiMsgId
+              ? { ...m, text: receivedStreamText || m.text || 'Không nhận được phản hồi từ AI.', streaming: false }
+              : m
+          )
+        );
+      } catch (streamErr) {
+        if (receivedStreamText.trim()) throw streamErr;
+        // Fallback sang API non-stream nếu SSE không khả dụng
+        const res = await documentService.chat(currentDoc.id, query);
+        const aiReply = res.data?.answer || 'Không nhận được phản hồi từ AI.';
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === aiMsgId
+              ? { ...m, text: aiReply, sources: res.data?.sources || [], streaming: false }
+              : m
+          )
+        );
+      }
     } catch (err) {
       console.error('Lỗi khi chat:', err);
-      const errMsg = {
-        id: `ai-err-${Date.now()}`,
-        sender: 'ai',
-        isError: true,
-        text: `⚠️ **Lỗi:** ${err.message || 'Không thể kết nối đến AI Service local. Vui lòng kiểm tra trạng thái các dịch vụ.'}`,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      };
-      setMessages((prev) => [...prev, errMsg]);
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === aiMsgId
+            ? {
+                ...m,
+                isError: true,
+                streaming: false,
+                text: `⚠️ **Lỗi:** ${err.message || 'Không thể kết nối đến AI Service local. Vui lòng kiểm tra trạng thái các dịch vụ.'}`,
+              }
+            : m
+        )
+      );
       if (showToast) showToast(err.message || 'Lỗi khi đặt câu hỏi cho AI.', 'error');
     } finally {
       setLoading(false);

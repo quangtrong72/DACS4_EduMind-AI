@@ -1,0 +1,99 @@
+{
+  "model_type": "extractive-question-answering",
+  "base_model": "deepset/xlm-roberta-base-squad2",
+  "base_model_license": "CC-BY-4.0",
+  "model_card": "https://huggingface.co/deepset/xlm-roberta-base-squad2",
+  "fine_tuned_checkpoint": "D:\\DACS4\\StudyAI\\ai_service\\checkpoints\\studyai-xlm-roberta-viqa",
+  "dataset_manifest": {
+    "source_files": [
+      "dataset\\source\\curated_qa.jsonl",
+      "dataset\\source\\curated_unanswerable.jsonl"
+    ],
+    "source_sha256": "6f099830f7b121e8d8b73285d303597790295cb6c01be9225d9793bf55d33f44",
+    "seed": 42,
+    "license": "CC-BY-4.0",
+    "topic_counts": {
+      "academic-skills": 7,
+      "ai-ml": 7,
+      "algorithms": 14,
+      "databases": 9,
+      "mathematics": 7,
+      "networks": 7,
+      "operating-systems": 9,
+      "programming": 7,
+      "software-engineering": 5
+    },
+    "split_counts": {
+      "train": 52,
+      "validation": 10,
+      "test": 10
+    },
+    "total_records": 72,
+    "normalization": "Unicode NFC and collapsed whitespace",
+    "duplicate_key": "topic + normalized question + normalized context"
+  },
+  "training": {
+    "started_at_utc": "2026-12-21T08:22:44.664143+00:00",
+    "seed": 42,
+    "device": "cpu",
+    "threads": 4,
+    "torch_version": "2.16.0+cpu",
+    "transformers_version": "4.57.6",
+    "epochs": 3,
+    "batch_size": 1,
+    "learning_rate": 2e-05,
+    "optimizer": "AdamW",
+    "weight_decay": 0.01,
+    "scheduler": "linear",
+    "warmup_steps": 15,
+    "max_length": 192,
+    "best_epoch": 1,
+    "best_validation_loss": 2.266183457057923,
+    "train_examples": 52,
+    "validation_examples": 10,
+    "test_examples": 10,
+    "duration_seconds": 318.87
+  },
+  "baseline_test": {
+    "count": 10,
+    "exact_match": 0.5,
+    "token_f1": 0.7
+  },
+  "fine_tuned_test": {
+    "count": 10,
+    "exact_match": 0.5,
+    "token_f1": 0.7452380952380953
+  },
+  "epoch_history": [
+    {
+      "epoch": 1,
+      "train_loss": 1.2139653788986975,
+      "validation_loss": 2.266183457057923,
+      "validation": {
+        "count": 10,
+        "exact_match": 0.5,
+        "token_f1": 0.8
+      }
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.4332003292421667,
+      "validation_loss": 2.4244738264533225,
+      "validation": {
+        "count": 10,
+        "exact_match": 0.4,
+        "token_f1": 0.78
+      }
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.2462243728357582,
+      "validation_loss": 2.3264833186141916,
+      "validation": {
+        "count": 10,
+        "exact_match": 0.4,
+        "token_f1": 0.78
+      }
+    }
+  ]
+}

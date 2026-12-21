@@ -119,16 +119,28 @@ const updateSubject = async (req, res) => {
       return res.status(400).json({ success: false, message: 'ID, mã môn học và tên môn học hợp lệ là bắt buộc.' });
     }
 
+    const cleanCode = code.trim().toUpperCase();
+    const cleanName = name.trim();
+
+    const existCheck = await pool.query(
+      'SELECT id FROM subjects WHERE UPPER(code) = $1 AND user_id IS NOT DISTINCT FROM $2 AND id <> $3',
+      [cleanCode, userId, subjectId]
+    );
+    if (existCheck.rows.length > 0) {
+      return res.status(409).json({ success: false, message: `Mã môn học "${cleanCode}" đã tồn tại.` });
+    }
+
     const result = await pool.query(
-      `UPDATE subjects SET code = $1, name = $2
-       WHERE id = $3 AND user_id IS NOT DISTINCT FROM $4
-       RETURNING id, code, name, user_id, created_at`,
-      [code.trim().toUpperCase(), name.trim(), subjectId, userId]
+      `UPDATE subjects s SET code = $1, name = $2
+       WHERE s.id = $3 AND s.user_id IS NOT DISTINCT FROM $4
+       RETURNING s.id, s.code, s.name, s.user_id, s.created_at,
+                 (SELECT COUNT(*)::int FROM documents d WHERE d.subject_id = s.id) AS document_count`,
+      [cleanCode, cleanName, subjectId, userId]
     );
     if (!result.rows.length) {
       return res.status(404).json({ success: false, message: 'Không tìm thấy môn học thuộc tài khoản hiện tại.' });
     }
-    return res.status(200).json({ success: true, data: result.rows[0] });
+    return res.status(200).json({ success: true, message: 'Cập nhật môn học thành công.', data: result.rows[0] });
   } catch (error) {
     if (error.code === '23505') {
       return res.status(409).json({ success: false, message: 'Mã môn học này đã được sử dụng.' });

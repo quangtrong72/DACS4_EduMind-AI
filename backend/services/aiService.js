@@ -17,6 +17,7 @@ const http = require('http');
 const https = require('https');
 const { PDFParse } = require('pdf-parse');
 const mammoth = require('mammoth');
+const JSZip = require('jszip');
 require('dotenv').config();
 
 // ============================================================
@@ -26,7 +27,7 @@ const OLLAMA_BASE_URL = process.env.OLLAMA_URL || 'http://localhost:11434';
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL || 'qwen2.5:3b';
 const OLLAMA_EMBEDDING_MODEL = process.env.OLLAMA_EMBEDDING_MODEL || 'nomic-embed-text';
 const AI_SERVICE_URL = (process.env.AI_SERVICE_URL || '').replace(/\/+$/, '');
-const OLLAMA_TIMEOUT_MS = parseInt(process.env.OLLAMA_TIMEOUT_MS || '120000', 10); // 2 phút
+const OLLAMA_TIMEOUT_MS = Math.max(300000, parseInt(process.env.OLLAMA_TIMEOUT_MS || '300000', 10)); // tối thiểu 5 phút cho CPU local
 const AI_SERVICE_TIMEOUT_MS = parseInt(process.env.AI_SERVICE_TIMEOUT_MS || '600000', 10);
 
 const requestAiService = (endpoint, payload) => new Promise((resolve, reject) => {
@@ -85,34 +86,28 @@ const requestAiService = (endpoint, payload) => new Promise((resolve, reject) =>
  * @param {object} options - Tùy chọn thêm (temperature, top_p, ...)
  * @returns {Promise<string>} - Văn bản được sinh ra
  */
-const callOllama = (prompt, options = {}) => {
-  if (AI_SERVICE_URL) {
-    return requestAiService('/generate', { prompt, options })
-      .then((result) => {
-        if (typeof result.response !== 'string' || !result.response.trim()) {
-          throw new Error('Python AI Service returned an empty generation.');
-        }
-        return result.response.trim();
-      });
+const callDirectOllama = (prompt, options = {}) => new Promise((resolve, reject) => {
+  const requestBody = {
+    model: OLLAMA_MODEL,
+    prompt: prompt,
+    stream: false,
+    options: {
+      temperature: options.temperature ?? 0.7,
+      top_p: options.top_p ?? 0.9,
+      num_predict: options.num_predict ?? 2048,
+      ...options.extra,
+    },
+  };
+  if (options.format) {
+    requestBody.format = options.format;
   }
-  return new Promise((resolve, reject) => {
-    const payload = JSON.stringify({
-      model: OLLAMA_MODEL,
-      prompt: prompt,
-      stream: false,
-      options: {
-        temperature: options.temperature ?? 0.7,
-        top_p: options.top_p ?? 0.9,
-        num_predict: options.num_predict ?? 2048,
-        ...options.extra,
-      },
-    });
+  const payload = JSON.stringify(requestBody);
 
-    const urlObj = new URL(`${OLLAMA_BASE_URL}/api/generate`);
-    const isHttps = urlObj.protocol === 'https:';
-    const lib = isHttps ? https : http;
+  const urlObj = new URL(`${OLLAMA_BASE_URL}/api/generate`);
+  const isHttps = urlObj.protocol === 'https:';
+  const lib = isHttps ? https : http;
 
-    const reqOptions = {
+  const reqOptions = {
       hostname: urlObj.hostname,
       port: urlObj.port || (isHttps ? 443 : 80),
       path: urlObj.pathname,
@@ -166,6 +161,119 @@ const callOllama = (prompt, options = {}) => {
     req.write(payload);
     req.end();
   });
+
+const streamDirectOllama = (prompt, options = {}, onToken = () => {}) => new Promise((resolve, reject) => {
+  const requestBody = {
+    model: OLLAMA_MODEL,
+    prompt: prompt,
+    stream: true,
+    options: {
+      temperature: options.temperature ?? 0.6,
+      top_p: options.top_p ?? 0.9,
+      num_predict: options.num_predict ?? 2048,
+      ...options.extra,
+    },
+  };
+  const payload = JSON.stringify(requestBody);
+  const urlObj = new URL(`${OLLAMA_BASE_URL}/api/generate`);
+  const isHttps = urlObj.protocol === 'https:';
+  const lib = isHttps ? https : http;
+
+  let fullText = '';
+  let lineBuffer = '';
+  let settled = false;
+
+  const finish = (err, text) => {
+    if (settled) return;
+    settled = true;
+    if (err) reject(err);
+    else resolve(text);
+  };
+
+  const req = lib.request({
+    hostname: urlObj.hostname,
+    port: urlObj.port || (isHttps ? 443 : 80),
+    path: urlObj.pathname,
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(payload),
+    },
+  }, (res) => {
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      let errBody = '';
+      res.on('data', (c) => { errBody += c.toString(); });
+      res.on('end', () => finish(new Error(`Ollama stream HTTP ${res.statusCode}: ${errBody.slice(0, 200)}`)));
+      return;
+    }
+
+    res.on('data', (chunk) => {
+      lineBuffer += chunk.toString('utf8');
+      const lines = lineBuffer.split('\n');
+      lineBuffer = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed.error) {
+            req.destroy();
+            finish(new Error(`Ollama lỗi: ${parsed.error}`));
+            return;
+          }
+          if (typeof parsed.response === 'string' && parsed.response.length > 0) {
+            fullText += parsed.response;
+            onToken(parsed.response);
+          }
+        } catch {
+          // Bỏ qua dòng JSON chưa hoàn chỉnh
+        }
+      }
+    });
+
+    res.on('end', () => {
+      if (lineBuffer.trim()) {
+        try {
+          const parsed = JSON.parse(lineBuffer.trim());
+          if (typeof parsed.response === 'string' && parsed.response.length > 0) {
+            fullText += parsed.response;
+            onToken(parsed.response);
+          }
+        } catch {}
+      }
+      finish(null, fullText.trim());
+    });
+  });
+
+  req.setTimeout(OLLAMA_TIMEOUT_MS, () => {
+    req.destroy();
+    finish(new Error(`Ollama stream timeout sau ${OLLAMA_TIMEOUT_MS / 1000}s.`));
+  });
+
+  req.on('error', (err) => {
+    if (err.code === 'ECONNREFUSED') {
+      finish(new Error('Không thể kết nối đến Ollama (ECONNREFUSED). Hãy chạy `ollama serve`.'));
+    } else {
+      finish(new Error(`Lỗi kết nối Ollama stream: ${err.message}`));
+    }
+  });
+
+  req.write(payload);
+  req.end();
+});
+
+const callOllama = async (prompt, options = {}) => {
+  if (AI_SERVICE_URL) {
+    try {
+      const result = await requestAiService('/generate', { prompt, options });
+      if (typeof result.response === 'string' && result.response.trim()) {
+        return result.response.trim();
+      }
+    } catch (err) {
+      console.warn(`[AI Service] /generate fallback to direct Ollama (${OLLAMA_BASE_URL}): ${err.message}`);
+    }
+  }
+  return callDirectOllama(prompt, options);
 };
 
 /**
@@ -249,27 +357,33 @@ const checkAiHealth = () => {
         }
       });
     });
-    request.setTimeout(5000, () => {
+    request.setTimeout(5000, async () => {
       request.destroy();
+      const ollama = await checkOllamaHealth();
       resolve({
-        running: false,
-        models: [],
+        running: ollama.running,
+        models: ollama.models,
         aiServiceEnabled: true,
         aiServiceRunning: false,
         aiServiceReady: false,
         aiServiceStatus: 'timeout',
-        ollamaRunning: false,
+        ollamaRunning: ollama.running,
+        answerMode: ollama.running ? 'ollama_direct' : null,
       });
     });
-    request.on('error', () => resolve({
-      running: false,
-      models: [],
-      aiServiceEnabled: true,
-      aiServiceRunning: false,
-      aiServiceReady: false,
-      aiServiceStatus: 'unavailable',
-      ollamaRunning: false,
-    }));
+    request.on('error', async () => {
+      const ollama = await checkOllamaHealth();
+      resolve({
+        running: ollama.running,
+        models: ollama.models,
+        aiServiceEnabled: true,
+        aiServiceRunning: false,
+        aiServiceReady: false,
+        aiServiceStatus: 'unavailable',
+        ollamaRunning: ollama.running,
+        answerMode: ollama.running ? 'ollama_direct' : null,
+      });
+    });
   });
 };
 
@@ -308,15 +422,43 @@ const ocrPDF = async (input) => {
 };
 
 const answerWithContext = async (question, context, maxAnswerTokens = 192) => {
-  const result = await requestAiService('/answer', {
-    question,
-    context,
-    max_answer_tokens: Math.min(64, Math.max(1, maxAnswerTokens)),
-  });
-  if (typeof result.answer !== 'string' || !result.answer.trim()) {
-    throw new Error('Python AI Service returned an empty answer.');
+  if (AI_SERVICE_URL) {
+    try {
+      const result = await requestAiService('/answer', {
+        question,
+        context,
+        max_answer_tokens: Math.min(64, Math.max(1, maxAnswerTokens)),
+      });
+      if (typeof result.answer === 'string' && result.answer.trim()) {
+        return result;
+      }
+    } catch (err) {
+      console.warn(`[AI Service] /answer fallback to direct Ollama (${OLLAMA_MODEL}): ${err.message}`);
+    }
   }
-  return result;
+
+  const prompt = `Bạn là trợ lý học tập EduMind AI. Hãy trả lời câu hỏi của sinh viên bằng tiếng Việt rõ ràng, chính xác, CHỈ dựa trên các đoạn tài liệu ngữ cảnh dưới đây.
+Nếu có thể, hãy trích dẫn nguồn bằng ký hiệu [Đoạn 1], [Đoạn 2]...
+Nếu ngữ cảnh không chứa thông tin để trả lời, hãy nói rõ là tài liệu chưa đề cập.
+
+NGỮ CẢNH TÀI LIỆU:
+${String(context || '').slice(0, 6000)}
+
+CÂU HỎI CỦA SINH VIÊN:
+${question}
+
+TRẢ LỜI:`;
+
+  const answer = await callDirectOllama(prompt, {
+    temperature: 0.3,
+    num_predict: 1024,
+  });
+
+  return {
+    answer,
+    model_mode: 'ollama_direct',
+    model: OLLAMA_MODEL,
+  };
 };
 
 // ============================================================
@@ -354,38 +496,120 @@ const extractTextFromDOCX = async (input) => {
   }
 };
 
+const decodeXmlEntities = (str) => String(str || '')
+  .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+  .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+  .replace(/&amp;/g, '&')
+  .replace(/&lt;/g, '<')
+  .replace(/&gt;/g, '>')
+  .replace(/&quot;/g, '"')
+  .replace(/&apos;/g, "'");
+
+const extractDrawingMlParagraphs = (xml) => {
+  const paragraphs = [];
+  const pMatches = xml.match(/<a:p\b[^>]*>[\s\S]*?<\/a:p>/g) || [];
+  for (const pXml of pMatches) {
+    const tMatches = pXml.match(/<a:t\b[^>]*>([\s\S]*?)<\/a:t>/g) || [];
+    const line = tMatches
+      .map((t) => decodeXmlEntities(t.replace(/<[^>]+>/g, '')))
+      .join('')
+      .trim();
+    if (line) paragraphs.push(line);
+  }
+  return paragraphs.join('\n');
+};
+
+/**
+ * Trích xuất toàn bộ văn bản từng slide (và ghi chú giảng viên nếu có) từ file PowerPoint (.pptx)
+ */
+const extractTextFromPPTX = async (input) => {
+  try {
+    const buffer = typeof input === 'string' ? fs.readFileSync(input) : input;
+    const zip = await JSZip.loadAsync(buffer);
+
+    const slideFiles = Object.keys(zip.files)
+      .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
+      .sort((a, b) => {
+        const numA = parseInt(a.match(/slide(\d+)\.xml/i)[1], 10);
+        const numB = parseInt(b.match(/slide(\d+)\.xml/i)[1], 10);
+        return numA - numB;
+      });
+
+    if (!slideFiles.length) {
+      return '';
+    }
+
+    const sections = [];
+    for (const slidePath of slideFiles) {
+      const slideNum = slidePath.match(/slide(\d+)\.xml/i)[1];
+      const slideXml = await zip.files[slidePath].async('string');
+      const slideText = extractDrawingMlParagraphs(slideXml);
+
+      const notesPath = `ppt/notesSlides/notesSlide${slideNum}.xml`;
+      let notesText = '';
+      if (zip.files[notesPath]) {
+        const notesXml = await zip.files[notesPath].async('string');
+        notesText = extractDrawingMlParagraphs(notesXml);
+      }
+
+      if (slideText || notesText) {
+        let block = `--- Slide ${slideNum} ---`;
+        if (slideText) block += `\n${slideText}`;
+        if (notesText) block += `\n[Ghi chú slide ${slideNum}]\n${notesText}`;
+        sections.push(block);
+      }
+    }
+
+    return sections.join('\n\n').trim();
+  } catch (error) {
+    console.error('[PPTX Extract Error]:', error.message);
+    throw new Error(`Lỗi khi đọc nội dung file PowerPoint (.pptx): ${error.message}`);
+  }
+};
+
 // ============================================================
 // HELPER: Trích xuất JSON sạch từ phản hồi AI
 // ============================================================
 const extractCleanJSON = (raw) => {
-  let cleaned = raw.trim();
+  let cleaned = String(raw || '').trim();
 
   // Xóa markdown code block nếu có
   cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/i, '').trim();
 
-  try {
-    return JSON.parse(cleaned);
-  } catch {
-    // Thử tìm mảng JSON
-    const arrStart = cleaned.indexOf('[');
-    const arrEnd = cleaned.lastIndexOf(']');
-    if (arrStart !== -1 && arrEnd > arrStart) {
+  const tryParse = (str) => {
+    try {
+      return JSON.parse(str);
+    } catch {
+      // Sửa lỗi dấu phẩy thừa trước ] hoặc }
+      const repaired = str.replace(/,\s*([}\]])/g, '$1');
       try {
-        return JSON.parse(cleaned.substring(arrStart, arrEnd + 1));
-      } catch {}
+        return JSON.parse(repaired);
+      } catch {
+        return null;
+      }
     }
+  };
 
-    // Thử tìm object JSON
-    const objStart = cleaned.indexOf('{');
-    const objEnd = cleaned.lastIndexOf('}');
-    if (objStart !== -1 && objEnd > objStart) {
-      try {
-        return JSON.parse(cleaned.substring(objStart, objEnd + 1));
-      } catch {}
-    }
+  const direct = tryParse(cleaned);
+  if (direct !== null) return direct;
 
-    throw new Error(`Không thể phân tích JSON từ AI. Raw: ${cleaned.substring(0, 200)}`);
+  // Thử tìm object JSON
+  const objStart = cleaned.indexOf('{');
+  const objEnd = cleaned.lastIndexOf('}');
+  if (objStart !== -1 && objEnd > objStart) {
+    const parsedObj = tryParse(cleaned.substring(objStart, objEnd + 1));
+    if (parsedObj !== null) return parsedObj;
   }
+
+  // Thử tìm mảng JSON
+  const arrStart = cleaned.indexOf('[');
+  const arrEnd = cleaned.lastIndexOf(']');
+  if (arrStart !== -1 && arrEnd > arrStart) {
+    const parsedArr = tryParse(cleaned.substring(arrStart, arrEnd + 1));
+    if (parsedArr !== null) return parsedArr;
+  }
+
+  throw new Error(`Không thể phân tích JSON từ AI. Raw: ${cleaned.substring(0, 200)}`);
 };
 
 // ============================================================
@@ -562,40 +786,221 @@ QUAN TRỌNG: Chỉ trả về JSON hợp lệ theo cấu trúc này, không th�
   "tips": ["Lời khuyên 1", "Lời khuyên 2", "Lời khuyên 3"]
 }`;
 
-  const rawText = await callOllama(prompt, { temperature: 0.5, num_predict: 2048 });
+  const rawText = await callOllama(prompt, { temperature: 0.4, num_predict: 2048, format: 'json' });
   return extractCleanJSON(rawText);
 };
 
+const normalizeQuizQuestions = (parsed, language = 'vi') => {
+  const list = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.questions)
+      ? parsed.questions
+      : Array.isArray(parsed?.quiz)
+        ? parsed.quiz
+        : [];
+
+  const letters = ['A', 'B', 'C', 'D'];
+  const valid = [];
+
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const question = typeof item.question === 'string' ? item.question.trim() : '';
+    if (!question || question.length < 10 || /^(câu hỏi|question)\s*\d+\??$/i.test(question)) continue;
+
+    let rawOptions = Array.isArray(item.options) ? item.options : [];
+    if (rawOptions.length !== 4) continue;
+
+    const options = rawOptions
+      .map((opt, idx) => {
+        const text = String(opt || '').trim();
+        if (!text || /^(lựa chọn|option)\s*\d+$/i.test(text.replace(/^[A-D][.)]\s*/i, ''))) return '';
+        return /^[A-D][.)]\s+/i.test(text) ? text : `${letters[idx]}. ${text}`;
+      })
+      .filter(Boolean);
+    if (options.length !== 4) continue;
+
+    const rawAnswer = String(item.answer || '').trim().toUpperCase();
+    const answerMatch = rawAnswer.match(/^([A-D])\b/);
+    const answer = answerMatch ? answerMatch[1] : '';
+    if (!letters.includes(answer)) continue;
+
+    const explanation =
+      typeof item.explanation === 'string' && item.explanation.trim().length > 3
+        ? item.explanation.trim()
+        : language === 'en'
+          ? `The correct answer is ${answer} based on the document.`
+          : `Đáp án đúng là ${answer} theo nội dung tài liệu.`;
+
+    valid.push({ question, options, answer, explanation });
+  }
+
+  return valid;
+};
+
+const normalizeForDedup = (text) =>
+  String(text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const isDuplicateQuestion = (candidateText, existingNormalizedList) => {
+  const norm = normalizeForDedup(candidateText);
+  if (!norm) return true;
+  const candTokens = new Set(norm.split(' ').filter((w) => w.length >= 2));
+
+  for (const prev of existingNormalizedList) {
+    if (prev === norm) return true;
+    const prevTokens = new Set(prev.split(' ').filter((w) => w.length >= 2));
+    if (!candTokens.size || !prevTokens.size) continue;
+    let intersection = 0;
+    for (const token of candTokens) {
+      if (prevTokens.has(token)) intersection += 1;
+    }
+    const union = candTokens.size + prevTokens.size - intersection;
+    if (union > 0 && intersection / union >= 0.68) {
+      return true;
+    }
+  }
+  return false;
+};
+
+const QUIZ_ANGLES = [
+  'tập trung vào định nghĩa, khái niệm cốt lõi và thuật ngữ quan trọng',
+  'tập trung vào so sánh, phân biệt ưu nhược điểm và điều kiện áp dụng',
+  'tập trung vào phân tích cơ chế hoạt động, quy trình từng bước và công thức/độ phức tạp',
+  'tập trung vào tình huống thực tế, ví dụ ứng dụng và ngoại lệ dễ nhầm lẫn',
+];
+
+const QUIZ_ANGLES_EN = [
+  'focusing on core definitions, concepts, and key terminology',
+  'focusing on comparisons, pros/cons, and conditions of applicability',
+  'focusing on underlying mechanisms, step-by-step workflows, and formulas/complexity',
+  'focusing on practical scenarios, real-world applications, and common edge cases',
+];
+
 /**
- * Sinh 5 câu hỏi trắc nghiệm từ nội dung tài liệu
+ * Sinh N câu hỏi trắc nghiệm khác nhau từ tài liệu (hỗ trợ 5 / 10 / 20 câu, tiếng Việt hoặc tiếng Anh)
+ * @param {string} textContext
+ * @param {{ count?: number, excludeQuestions?: string[], language?: 'vi' | 'en' }} options
  */
-const generateQuiz = async (textContext) => {
+const generateQuiz = async (textContext, options = {}) => {
   if (!textContext || textContext.trim().length === 0) {
     throw new Error('Tài liệu không có nội dung để tạo bài trắc nghiệm.');
   }
 
-  const contextSnippet = textContext.slice(0, 10000);
+  const targetCount = Math.min(20, Math.max(1, Number(options.count) || 5));
+  const language = options.language === 'en' ? 'en' : 'vi';
+  const initialExcluded = Array.isArray(options.excludeQuestions)
+    ? options.excludeQuestions.filter((q) => typeof q === 'string' && q.trim())
+    : [];
 
-  const prompt = `Dựa vào nội dung tài liệu sau, tạo 5 câu hỏi trắc nghiệm ôn tập:
+  const fullText = textContext.trim();
+  const collected = [];
+  const seenNormalized = initialExcluded.map(normalizeForDedup).filter(Boolean);
+  const seenRawQuestions = [...initialExcluded];
 
---- NỘI DUNG ---
+  const maxBatches = Math.ceil(targetCount / 5) + 2;
+  let lastError = null;
+
+  for (let batch = 0; batch < maxBatches && collected.length < targetCount; batch += 1) {
+    const remaining = targetCount - collected.length;
+    const batchSize = Math.min(5, remaining);
+
+    // Xoay lát cắt tài liệu nếu tài liệu dài để mỗi batch khai thác phần kiến thức khác nhau
+    const windowSize = 6500;
+    let contextSnippet;
+    if (fullText.length <= windowSize) {
+      contextSnippet = fullText;
+    } else {
+      const maxStart = fullText.length - windowSize;
+      const start = Math.floor(((batch % 4) / 3) * maxStart);
+      contextSnippet = fullText.slice(start, start + windowSize);
+    }
+
+    const recentExcluded = seenRawQuestions.slice(-18);
+    let prompt;
+
+    if (language === 'en') {
+      const angleEn = QUIZ_ANGLES_EN[batch % QUIZ_ANGLES_EN.length];
+      const excludeBlockEn = recentExcluded.length
+        ? `\nDO NOT repeat or paraphrase any of the following existing questions:\n${recentExcluded
+            .map((q, idx) => `${idx + 1}. ${q}`)
+            .join('\n')}\n`
+        : '';
+
+      prompt = `You are a university professor. Read the document carefully and create EXACTLY ${batchSize} NEW, DISTINCT multiple-choice questions strictly in ENGLISH (${angleEn}).
+Even if the source document is written in Vietnamese or another language, you MUST write ALL questions, all 4 options, and all explanations in natural academic ENGLISH.
+NEVER write placeholder text like "Question 1?" or "Option 1".
+${excludeBlockEn}
+--- DOCUMENT CONTENT ---
 ${contextSnippet}
-----------------
+------------------------
 
-QUAN TRỌNG: Chỉ trả về mảng JSON hợp lệ, không thêm văn bản nào khác:
-[
-  {
-    "question": "Câu hỏi 1?",
-    "options": ["A. Lựa chọn 1", "B. Lựa chọn 2", "C. Lựa chọn 3", "D. Lựa chọn 4"],
-    "answer": "A",
-    "explanation": "Giải thích tại sao đáp án A đúng."
+Return ONLY valid JSON (top-level object with key "questions" containing an array of ${batchSize} items):
+Each item in "questions" must have exactly 4 fields:
+- "question": a clear, specific, self-contained question in English
+- "options": an array of exactly 4 strings starting with "A. ", "B. ", "C. ", "D. " in English
+- "answer": a single uppercase letter "A", "B", "C", or "D"
+- "explanation": a concise explanation in English of why that answer is correct
+
+Return ONLY valid JSON.`;
+    } else {
+      const angle = QUIZ_ANGLES[batch % QUIZ_ANGLES.length];
+      const excludeBlock = recentExcluded.length
+        ? `\nTUYỆT ĐỐI KHÔNG lặp lại hoặc hỏi trùng ý với các câu hỏi đã có sau:\n${recentExcluded
+            .map((q, idx) => `${idx + 1}. ${q}`)
+            .join('\n')}\n`
+        : '';
+
+      prompt = `Bạn là giảng viên đại học. Hãy đọc kỹ tài liệu dưới đây và tạo ĐÚNG ${batchSize} câu hỏi trắc nghiệm MỚI, KHÁC NHAU hoàn toàn bằng TIẾNG VIỆT (${angle}).
+QUAN TRỌNG: Dù tài liệu gốc viết bằng tiếng Anh hay ngôn ngữ khác, BẮT BUỘC phải viết toàn bộ câu hỏi, 4 đáp án A/B/C/D và phần giải thích bằng TIẾNG VIỆT tự nhiên (có thể giữ nguyên thuật ngữ chuyên ngành tiếng Anh trong ngoặc nếu cần).
+TUYỆT ĐỐI không viết nội dung mẫu chung chung như "Câu hỏi 1?" hay "Lựa chọn 1".
+${excludeBlock}
+--- NỘI DUNG TÀI LIỆU ---
+${contextSnippet}
+-------------------------
+
+Yêu cầu định dạng JSON duy nhất (top-level object có khóa "questions" là mảng ${batchSize} phần tử):
+Mỗi phần tử trong mảng "questions" gồm đúng 4 trường:
+- "question": chuỗi câu hỏi cụ thể, độc lập, viết bằng tiếng Việt
+- "options": mảng đúng 4 đáp án tiếng Việt bắt đầu bằng "A. ", "B. ", "C. ", "D. "
+- "answer": chỉ 1 chữ cái in hoa "A", "B", "C" hoặc "D"
+- "explanation": giải thích ngắn gọn bằng tiếng Việt vì sao đáp án đó đúng
+
+Chỉ trả về JSON hợp lệ.`;
+    }
+
+    try {
+      const rawText = await callOllama(prompt, {
+        temperature: Math.min(0.75, 0.35 + batch * 0.08),
+        num_predict: 2500,
+        format: 'json',
+      });
+      const parsed = extractCleanJSON(rawText);
+      const candidates = normalizeQuizQuestions(parsed, language);
+
+      for (const q of candidates) {
+        if (collected.length >= targetCount) break;
+        if (!isDuplicateQuestion(q.question, seenNormalized)) {
+          collected.push(q);
+          seenNormalized.push(normalizeForDedup(q.question));
+          seenRawQuestions.push(q.question);
+        }
+      }
+    } catch (err) {
+      lastError = err;
+      console.warn(`[generateQuiz] Batch ${batch + 1} thất bại:`, err.message);
+    }
   }
-]
 
-Tạo đúng 5 câu, bắt đầu trả lời với dấu [:`;
+  if (collected.length > 0) {
+    return collected.slice(0, targetCount);
+  }
 
-  const rawText = await callOllama(prompt, { temperature: 0.6, num_predict: 2048 });
-  return extractCleanJSON(rawText);
+  throw lastError || new Error('Không thể tạo bài trắc nghiệm từ AI. Vui lòng thử lại.');
 };
 
 const generateEssayQuiz = async (textContext, count = 5, difficulty = 'trung bình') => {
@@ -607,7 +1012,7 @@ Mỗi câu gồm question, referenceAnswer, rubric (mảng tiêu chí chấm), d
 Chỉ trả về JSON hợp lệ dạng {"questions":[...]} bằng tiếng Việt.
 Tài liệu:
 ${textContext.slice(0, 10000)}`;
-  const raw = await callOllama(prompt, { temperature: 0.4, num_predict: 2500 });
+  const raw = await callOllama(prompt, { temperature: 0.4, num_predict: 2500, format: 'json' });
   const result = extractCleanJSON(raw);
   const questions = Array.isArray(result) ? result : result.questions;
   if (!Array.isArray(questions) || !questions.length ||
@@ -625,7 +1030,7 @@ Câu hỏi: ${question}
 Đáp án tham khảo: ${referenceAnswer}
 Tiêu chí: ${JSON.stringify(rubric)}
 Câu trả lời của sinh viên: ${answer}`;
-  const raw = await callOllama(prompt, { temperature: 0.1, num_predict: 1200 });
+  const raw = await callOllama(prompt, { temperature: 0.1, num_predict: 1200, format: 'json' });
   const result = extractCleanJSON(raw);
   if (!Number.isFinite(Number(result.score)) || !Number.isFinite(Number(result.maxScore)) ||
       Number(result.score) < 0 || Number(result.maxScore) <= 0 ||
@@ -635,35 +1040,74 @@ Câu trả lời của sinh viên: ${answer}`;
   return result;
 };
 
+const normalizeFlashcards = (parsed) => {
+  const list = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.flashcards)
+      ? parsed.flashcards
+      : Array.isArray(parsed?.cards)
+        ? parsed.cards
+        : [];
+
+  const valid = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const front = typeof item.front === 'string' ? item.front.trim() : '';
+    const back = typeof item.back === 'string' ? item.back.trim() : '';
+    if (!front || !back || front.length < 2 || back.length < 4) continue;
+    const hint =
+      typeof item.hint === 'string' && item.hint.trim()
+        ? item.hint.trim()
+        : 'Ôn lại khái niệm chính trong tài liệu.';
+    valid.push({ front, back, hint });
+  }
+  return valid;
+};
+
 /**
- * Sinh 6 thẻ ghi nhớ (Flashcards) từ tài liệu
+ * Sinh 6 thẻ ghi nhớ (Flashcards) từ tài liệu (JSON mode + retry tự động)
  */
 const generateFlashcards = async (textContext) => {
   if (!textContext || textContext.trim().length === 0) {
     throw new Error('Tài liệu không có nội dung để tạo thẻ ghi nhớ.');
   }
 
-  const contextSnippet = textContext.slice(0, 10000);
+  const contextSnippet = textContext.slice(0, 8000);
+  const prompt = `Bạn là trợ lý học tập EduMind AI. Từ nội dung tài liệu dưới đây, hãy trích xuất ĐÚNG 6 khái niệm hoặc thuật ngữ quan trọng bằng tiếng Việt để tạo thẻ Flashcard ôn tập.
 
-  const prompt = `Từ nội dung tài liệu sau, trích xuất 6 khái niệm/thuật ngữ then chốt tạo Flashcard:
-
---- NỘI DUNG ---
+--- NỘI DUNG TÀI LIỆU ---
 ${contextSnippet}
-----------------
+-------------------------
 
-QUAN TRỌNG: Chỉ trả về mảng JSON hợp lệ, không thêm văn bản nào khác:
-[
-  {
-    "front": "Thuật ngữ hoặc câu hỏi",
-    "back": "Định nghĩa hoặc giải thích chi tiết",
-    "hint": "Gợi ý ngắn gọn để nhớ"
+Yêu cầu định dạng JSON duy nhất (top-level object có khóa "flashcards" là mảng 6 phần tử):
+Mỗi phần tử trong mảng "flashcards" gồm đúng 3 trường chuỗi:
+- "front": thuật ngữ hoặc câu hỏi ngắn gọn
+- "back": định nghĩa hoặc giải thích chính xác dựa trên tài liệu
+- "hint": gợi ý ngắn gọn để dễ nhớ
+
+Chỉ trả về JSON hợp lệ.`;
+
+  let lastError = null;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const rawText = await callOllama(prompt, {
+        temperature: attempt === 1 ? 0.35 : 0.5,
+        num_predict: 2048,
+        format: 'json',
+      });
+      const parsed = extractCleanJSON(rawText);
+      const cards = normalizeFlashcards(parsed);
+      if (cards.length >= 3) {
+        return cards.slice(0, 6);
+      }
+      lastError = new Error('AI tạo chưa đủ thẻ Flashcard hợp lệ từ tài liệu.');
+    } catch (err) {
+      lastError = err;
+      console.warn(`[generateFlashcards] Lần thử ${attempt}/3 thất bại:`, err.message);
+    }
   }
-]
 
-Tạo đúng 6 thẻ, bắt đầu trả lời với dấu [:`;
-
-  const rawText = await callOllama(prompt, { temperature: 0.5, num_predict: 1500 });
-  return extractCleanJSON(rawText);
+  throw lastError || new Error('Không thể tạo bộ Flashcard từ AI. Vui lòng thử lại.');
 };
 
 // ============================================================
@@ -672,6 +1116,7 @@ Tạo đúng 6 thẻ, bắt đầu trả lời với dấu [:`;
 module.exports = {
   extractTextFromPDF,
   extractTextFromDOCX,
+  extractTextFromPPTX,
   summarizeText,
   askAI,
   answerWithContext,
@@ -684,6 +1129,7 @@ module.exports = {
   generateFlashcards,
   checkOllamaHealth,
   checkAiHealth,
+  streamDirectOllama,
   createEmbedding,
   createEmbeddings,
   ocrPDF,

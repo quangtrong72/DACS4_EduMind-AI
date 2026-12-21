@@ -33,12 +33,22 @@ export const documentService = {
    * @param {number|string} documentId
    */
   async summarize(documentId) {
-    const response = await api.post(`/documents/${documentId}/summarize`);
+    const response = await api.post(`/documents/${documentId}/summarize`, {}, { timeout: 300000 });
     return response.data;
   },
 
   async getSummaries(documentId) {
     const response = await api.get(`/documents/${documentId}/summaries`);
+    return response.data;
+  },
+
+  async getSubjectSummaries(subjectId) {
+    const response = await api.get(`/documents/subject/${subjectId}/summaries`);
+    return response.data;
+  },
+
+  async deleteSummary(summaryId) {
+    const response = await api.delete(`/documents/summaries/${summaryId}`);
     return response.data;
   },
 
@@ -48,7 +58,7 @@ export const documentService = {
    * @param {string} question
    */
   async chat(documentId, question) {
-    const response = await api.post(`/documents/${documentId}/chat`, { question });
+    const response = await api.post(`/documents/${documentId}/chat`, { question }, { timeout: 300000 });
     return response.data;
   },
 
@@ -62,21 +72,36 @@ export const documentService = {
   },
 
   /**
-   * Yêu cầu AI sinh bài trắc nghiệm từ tài liệu
+   * Yêu cầu AI sinh bài trắc nghiệm từ tài liệu (hỗ trợ chọn 5/10/20 câu & tạo thêm câu hỏi mới)
    * @param {number|string} documentId
+   * @param {{ count?: number, excludeQuestions?: string[], appendToQuizId?: number|null }} options
    */
-  async generateQuiz(documentId) {
-    const response = await api.post(`/documents/${documentId}/quiz`);
+  async generateQuiz(documentId, options = {}) {
+    const payload = {
+      count: options.count || 5,
+      language: options.language === 'en' ? 'en' : 'vi',
+      exclude_questions: options.excludeQuestions || [],
+      append_to_quiz_id: options.appendToQuizId || null,
+    };
+    const response = await api.post(`/documents/${documentId}/quiz`, payload, { timeout: 300000 });
     return response.data;
   },
 
   async generateEssayQuiz(documentId, count = 5, difficulty = 'medium') {
-    const response = await api.post(`/documents/${documentId}/essay-quiz`, { count, difficulty });
+    const response = await api.post(
+      `/documents/${documentId}/essay-quiz`,
+      { count, difficulty },
+      { timeout: 300000 }
+    );
     return response.data;
   },
 
   async submitEssayQuiz(documentId, quizId, answers) {
-    const response = await api.post(`/documents/${documentId}/essay-quiz/${quizId}/submit`, { answers });
+    const response = await api.post(
+      `/documents/${documentId}/essay-quiz/${quizId}/submit`,
+      { answers },
+      { timeout: 300000 }
+    );
     return response.data;
   },
 
@@ -103,7 +128,18 @@ export const documentService = {
    * @param {number|string} documentId
    */
   async generateFlashcards(documentId) {
-    const response = await api.post(`/documents/${documentId}/flashcards`);
+    const response = await api.post(`/documents/${documentId}/flashcards`, {}, { timeout: 300000 });
+    return response.data;
+  },
+
+  async getFlashcardSets(subjectId) {
+    const url = subjectId ? `/documents/flashcards/subject/${subjectId}` : '/documents/flashcards';
+    const response = await api.get(url);
+    return response.data;
+  },
+
+  async deleteFlashcardSet(setId) {
+    const response = await api.delete(`/documents/flashcards/${setId}`);
     return response.data;
   },
 

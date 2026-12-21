@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import ReactMarkdown from 'react-markdown';
 import {
   Upload,
@@ -13,9 +13,15 @@ import {
   X,
   Copy,
   Calendar,
-  HardDrive
+  HardDrive,
+  Eye,
+  History,
+  Download,
+  Printer
 } from 'lucide-react';
 import documentService from '../services/documentService';
+import { streamSsePost } from '../services/streamClient';
+import { downloadMarkdown, exportMarkdownToPdf } from '../utils/exportUtils';
 
 export default function DocumentList({
   subject,
@@ -37,7 +43,27 @@ export default function DocumentList({
   });
   const [deletingId, setDeletingId] = useState(null);
   const [copied, setCopied] = useState(false);
+  const [savedSummaries, setSavedSummaries] = useState([]);
+  const [loadingSummaries, setLoadingSummaries] = useState(false);
+  const [deletingSummaryId, setDeletingSummaryId] = useState(null);
   const fileInputRef = useRef(null);
+
+  const loadSummaries = useCallback(async () => {
+    if (!subject?.id) return;
+    try {
+      setLoadingSummaries(true);
+      const res = await documentService.getSubjectSummaries(subject.id);
+      setSavedSummaries(res?.data || []);
+    } catch {
+      setSavedSummaries([]);
+    } finally {
+      setLoadingSummaries(false);
+    }
+  }, [subject?.id]);
+
+  useEffect(() => {
+    loadSummaries();
+  }, [loadSummaries]);
 
   // Drag and drop handlers
   const handleDrag = (e) => {
@@ -69,13 +95,13 @@ export default function DocumentList({
     if (!file) return;
 
     // Kiểm tra định dạng
-    const validExtensions = ['.pdf', '.txt', '.docx'];
+    const validExtensions = ['.pdf', '.txt', '.docx', '.pptx', '.md', '.csv', '.json'];
     const fileName = file.name.toLowerCase();
     const isValid = validExtensions.some((ext) => fileName.endsWith(ext));
 
     if (!isValid) {
-      if (showToast) showToast('Chỉ hỗ trợ file PDF (.pdf) hoặc văn bản (.txt, .docx).', 'error');
-      else alert('Chỉ hỗ trợ file PDF (.pdf) hoặc văn bản (.txt, .docx).');
+      if (showToast) showToast('Chỉ hỗ trợ file .pdf, .docx, .pptx, .txt, .md, .csv hoặc .json.', 'error');
+      else alert('Chỉ hỗ trợ file .pdf, .docx, .pptx, .txt, .md, .csv hoặc .json.');
       return;
     }
 
@@ -84,8 +110,7 @@ export default function DocumentList({
       const res = await documentService.upload(file, subject.id);
       if (fileInputRef.current) fileInputRef.current.value = '';
       if (showToast) {
-        const indexingWarning = res.data?.indexing_warning;
-        showToast(indexingWarning || `Tải lên thành công: ${file.name}`, indexingWarning ? 'error' : 'success');
+        showToast(`Tải lên và trích xuất văn bản thành công: ${file.name}`, 'success');
       }
       onRefresh();
     } catch (err) {
@@ -108,12 +133,34 @@ export default function DocumentList({
     });
 
     try {
-      const res = await documentService.summarize(doc.id);
-      setSummaryModal((prev) => ({
-        ...prev,
-        loading: false,
-        content: res.data?.summary || 'Không có nội dung tóm tắt.',
-      }));
+      let streamedText = '';
+      try {
+        await streamSsePost(
+          `/documents/${doc.id}/summarize/stream`,
+          {},
+          {
+            onToken: (_token, fullText) => {
+              streamedText = fullText;
+              setSummaryModal((prev) => ({
+                ...prev,
+                loading: false,
+                content: fullText,
+              }));
+            },
+          }
+        );
+        if (!streamedText.trim()) throw new Error('Stream tóm tắt trống.');
+      } catch (streamErr) {
+        if (streamedText.trim()) throw streamErr;
+        // Fallback sang API non-stream
+        const res = await documentService.summarize(doc.id);
+        setSummaryModal((prev) => ({
+          ...prev,
+          loading: false,
+          content: res.data?.summary || 'Không có nội dung tóm tắt.',
+        }));
+      }
+      loadSummaries();
     } catch (err) {
       setSummaryModal((prev) => ({
         ...prev,
@@ -130,6 +177,30 @@ export default function DocumentList({
     setCopied(true);
     if (showToast) showToast('Đã sao chép nội dung tóm tắt vào clipboard!');
     setTimeout(() => setCopied(false), 2000);
+  };
+
+  const handleViewSavedSummary = (item) => {
+    setSummaryModal({
+      isOpen: true,
+      doc: { id: item.document_id, file_name: item.file_name },
+      loading: false,
+      content: item.summary || '',
+      error: '',
+    });
+  };
+
+  const handleDeleteSummary = async (item) => {
+    if (!window.confirm(`Xóa bản tóm tắt của "${item.file_name}"?`)) return;
+    try {
+      setDeletingSummaryId(item.id);
+      await documentService.deleteSummary(item.id);
+      setSavedSummaries((prev) => prev.filter((s) => s.id !== item.id));
+      showToast?.('Đã xóa bản tóm tắt.');
+    } catch (err) {
+      showToast?.(err.message || 'Không thể xóa bản tóm tắt.', 'error');
+    } finally {
+      setDeletingSummaryId(null);
+    }
   };
 
   // Xóa tài liệu
@@ -188,7 +259,7 @@ export default function DocumentList({
         <input
           ref={fileInputRef}
           type="file"
-          accept=".pdf,.txt,.docx"
+          accept=".pdf,.txt,.docx,.pptx,.md,.csv,.json"
           onChange={handleFileChange}
           className="hidden"
         />
@@ -211,15 +282,15 @@ export default function DocumentList({
           <h4 className="text-base font-bold text-slate-800 mb-1">
             {uploading
               ? 'Đang tải lên & trích xuất dữ liệu...'
-              : 'Kéo thả file PDF giáo trình vào đây, hoặc nhấn để duyệt'}
+              : 'Kéo thả file giáo trình / slide vào đây, hoặc nhấn để duyệt'}
           </h4>
           <p className="text-xs text-slate-500 max-w-sm mb-3">
-            Hỗ trợ tài liệu học phần định dạng PDF (tối đa 50MB). AI sẽ tự động đọc nội dung để chuẩn bị cho tóm tắt & hỏi đáp.
+            Hỗ trợ tài liệu học phần PDF, Word, PowerPoint (.pptx)... (tối đa 100MB). AI sẽ tự động đọc nội dung để chuẩn bị cho tóm tắt & hỏi đáp.
           </p>
 
           <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-700">
             <FileText className="w-3.5 h-3.5 text-indigo-600" />
-            PDF, TXT, DOCX
+            PDF, DOCX, PPTX, TXT, MD, CSV, JSON
           </span>
         </div>
       </div>
@@ -350,6 +421,78 @@ export default function DocumentList({
         )}
       </div>
 
+      {/* Lịch sử Tóm tắt đã lưu */}
+      <div className="pt-2">
+        <div className="flex items-center justify-between mb-3">
+          <h3 className="text-sm font-bold text-slate-800 flex items-center gap-2">
+            <History className="w-4 h-4 text-indigo-600" />
+            <span>Lịch sử Tóm tắt đã lưu</span>
+            <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-indigo-50 text-indigo-700">
+              {savedSummaries.length}
+            </span>
+          </h3>
+          {loadingSummaries && <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />}
+        </div>
+
+        {savedSummaries.length === 0 ? (
+          <div className="bg-white rounded-2xl border border-dashed border-slate-200 p-5 text-center text-xs text-slate-400">
+            Chưa có bản tóm tắt nào được lưu cho môn học này. Nhấn <strong>"Tóm tắt"</strong> ở tài liệu bên trên để tạo và lưu tự động.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {savedSummaries.map((item) => (
+              <div
+                key={item.id}
+                className="bg-white border border-slate-200/90 hover:border-indigo-200 rounded-2xl p-4 shadow-xs flex flex-col justify-between gap-3 transition-all"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold text-slate-900 truncate" title={item.file_name}>
+                      📄 {item.file_name}
+                    </h4>
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-100 text-slate-600 shrink-0">
+                      {item.model_name || 'qwen2.5:3b'}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-xs text-slate-600 line-clamp-3 leading-relaxed whitespace-pre-line">
+                    {item.summary}
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+                  <span className="text-[11px] text-slate-400">
+                    {formatDate(item.created_at)}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleViewSavedSummary(item)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold transition-colors"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>Xem lại</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingSummaryId === item.id}
+                      onClick={() => handleDeleteSummary(item)}
+                      title="Xóa bản tóm tắt"
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors disabled:opacity-40"
+                    >
+                      {deletingSummaryId === item.id ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
       {/* Modal Tóm tắt tài liệu */}
       {summaryModal.isOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -375,20 +518,51 @@ export default function DocumentList({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {summaryModal.content && (
-                  <button
-                    onClick={handleCopySummary}
-                    title="Sao chép nội dung"
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-600 hover:text-indigo-600 bg-white border border-slate-200 rounded-lg hover:border-slate-300 transition-colors"
-                  >
-                    {copied ? (
-                      <CheckCircle className="w-3.5 h-3.5 text-emerald-600" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                    <span>{copied ? 'Đã chép' : 'Sao chép'}</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        downloadMarkdown(
+                          `TomTat_${summaryModal.doc?.file_name || 'tailieu'}`,
+                          `# Tóm tắt: ${summaryModal.doc?.file_name || 'Tài liệu'}\n\n${summaryModal.content}`
+                        )
+                      }
+                      title="Xuất file Markdown (.md)"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-600 hover:text-indigo-600 bg-white border border-slate-200 rounded-lg hover:border-slate-300 transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Xuất .md</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        exportMarkdownToPdf(
+                          `Tóm tắt: ${summaryModal.doc?.file_name || 'Tài liệu'}`,
+                          summaryModal.content,
+                          subject?.name ? `Môn học: ${subject.name}` : ''
+                        )
+                      }
+                      title="Xuất / In PDF"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-600 hover:text-indigo-600 bg-white border border-slate-200 rounded-lg hover:border-slate-300 transition-colors"
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Xuất PDF</span>
+                    </button>
+                    <button
+                      onClick={handleCopySummary}
+                      title="Sao chép nội dung"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-slate-600 hover:text-indigo-600 bg-white border border-slate-200 rounded-lg hover:border-slate-300 transition-colors"
+                    >
+                      {copied ? (
+                        <CheckCircle className="w-3.5 h-3.5 text-emerald-600" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copied ? 'Đã chép' : 'Sao chép'}</span>
+                    </button>
+                  </>
                 )}
                 <button
                   onClick={() => setSummaryModal({ ...summaryModal, isOpen: false })}

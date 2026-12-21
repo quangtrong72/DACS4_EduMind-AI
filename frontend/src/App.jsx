@@ -23,11 +23,47 @@ import {
   Compass,
   CheckSquare,
   BarChart3,
-  Lightbulb
+  Lightbulb,
+  Shield,
+  Pencil,
+  Globe
 } from 'lucide-react';
 import subjectService from './services/subjectService';
 import documentService from './services/documentService';
-import authService from './services/authService';
+import authService, { resolveAvatarUrl } from './services/authService';
+import api from './services/api';
+
+const SUBJECT_ACCENTS = [
+  {
+    bar: 'bg-indigo-500',
+    badge: 'bg-indigo-50 text-indigo-700 border-indigo-100',
+    icon: 'text-indigo-600',
+  },
+  {
+    bar: 'bg-sky-500',
+    badge: 'bg-sky-50 text-sky-700 border-sky-100',
+    icon: 'text-sky-600',
+  },
+  {
+    bar: 'bg-teal-500',
+    badge: 'bg-teal-50 text-teal-700 border-teal-100',
+    icon: 'text-teal-600',
+  },
+  {
+    bar: 'bg-amber-500',
+    badge: 'bg-amber-50 text-amber-700 border-amber-100',
+    icon: 'text-amber-600',
+  },
+];
+
+const getSubjectAccent = (code = '') => {
+  const str = String(code || '');
+  let hash = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    hash = (hash * 31 + str.charCodeAt(i)) >>> 0;
+  }
+  return SUBJECT_ACCENTS[hash % SUBJECT_ACCENTS.length];
+};
 
 import DocumentList from './components/DocumentList';
 import AIChatWindow from './components/AIChatWindow';
@@ -38,10 +74,17 @@ import StudyPlanner from './components/StudyPlanner';
 import AIProblemSolver from './components/AIProblemSolver';
 import Notes from './components/Notes';
 import Dashboard from './components/Dashboard';
+import AdminLayout from './components/admin/AdminLayout';
+import AdminRoute from './components/admin/AdminRoute';
+import NotificationBell from './components/NotificationBell';
+import PomodoroWidget from './components/PomodoroWidget';
+import CommunityLibrary from './components/CommunityLibrary';
 
 export default function App() {
   // Navigation / Main View State
-  const [currentView, setCurrentView] = useState('subjects'); // 'subjects' | 'planner' | 'solver'
+  const [currentView, setCurrentView] = useState(() =>
+    window.location.pathname.startsWith('/admin') ? 'admin' : 'subjects'
+  ); // 'subjects' | 'planner' | 'solver' | 'dashboard' | 'notes' | 'admin'
   const [activeSubject, setActiveSubject] = useState(null);
   const [activeTab, setActiveTab] = useState('documents'); // 'documents' | 'chat' | 'quiz'
   const [selectedDocId, setSelectedDocId] = useState(null);
@@ -49,19 +92,27 @@ export default function App() {
   // User Auth State
   const [currentUser, setCurrentUser] = useState(null);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState('login');
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
+
+  const openAuthModal = useCallback((mode = 'login') => {
+    setAuthModalMode(mode);
+    setIsAuthModalOpen(true);
+  }, []);
 
   // Subject List State
   const [subjects, setSubjects] = useState([]);
   const [loadingSubjects, setLoadingSubjects] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
+  const [upcomingDeadlineCount, setUpcomingDeadlineCount] = useState(0);
 
   // Documents State (for active subject)
   const [documents, setDocuments] = useState([]);
   const [loadingDocs, setLoadingDocs] = useState(false);
 
-  // Subject Create Modal State
+  // Subject Create / Edit Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editingSubject, setEditingSubject] = useState(null);
   const [code, setCode] = useState('');
   const [name, setName] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -81,10 +132,26 @@ export default function App() {
     }, 4000);
   }, []);
 
-  // Check saved user on mount
+  const navigateView = useCallback((view) => {
+    setActiveSubject(null);
+    setCurrentView(view);
+    const targetPath = view === 'admin' ? '/admin' : '/';
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, '', targetPath);
+    }
+  }, []);
+
+  // Check saved user on mount & sync popstate
   useEffect(() => {
     const saved = authService.getCurrentUser();
     if (saved) setCurrentUser(saved);
+
+    const handlePopState = () => {
+      setActiveSubject(null);
+      setCurrentView(window.location.pathname.startsWith('/admin') ? 'admin' : 'subjects');
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
   // Fetch subjects list from backend
@@ -113,6 +180,39 @@ export default function App() {
   useEffect(() => {
     fetchSubjects();
   }, []);
+
+  // Load upcoming / overdue study plan deadlines count for Home greeting summary
+  useEffect(() => {
+    if (!currentUser || !localStorage.getItem('studyai_token')) {
+      setUpcomingDeadlineCount(0);
+      return;
+    }
+    let cancelled = false;
+    api
+      .get('/ai/study-plans')
+      .then((res) => {
+        if (cancelled) return;
+        const plans = res.data?.data || [];
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        let dueCount = 0;
+        plans.forEach((plan) => {
+          const total = plan.total_tasks || 0;
+          const completed = Object.values(plan.task_states || {}).filter(Boolean).length;
+          if (total > 0 && completed >= total) return;
+          if (plan.deadline) {
+            const target = new Date(`${String(plan.deadline).slice(0, 10)}T00:00:00`);
+            const diffDays = Math.round((target.getTime() - today.getTime()) / 86400000);
+            if (diffDays <= 3) dueCount += 1;
+          }
+        });
+        setUpcomingDeadlineCount(dueCount);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser, currentView]);
 
   // Fetch documents for the active subject
   const fetchDocuments = useCallback(async (subjectId) => {
@@ -161,14 +261,27 @@ export default function App() {
     return subjects.reduce((sum, s) => sum + (s.document_count || 0), 0);
   }, [subjects]);
 
-  // Handle open/close add subject modal
+  // Handle open/close add or edit subject modal
   const handleOpenModal = () => {
     if (!currentUser) {
-      setIsAuthModalOpen(true);
+      openAuthModal('login');
       return;
     }
+    setEditingSubject(null);
     setCode('');
     setName('');
+    setFormError('');
+    setIsModalOpen(true);
+  };
+
+  const handleOpenEditModal = (sub) => {
+    if (!currentUser) {
+      openAuthModal('login');
+      return;
+    }
+    setEditingSubject(sub);
+    setCode(sub.code || '');
+    setName(sub.name || '');
     setFormError('');
     setIsModalOpen(true);
   };
@@ -176,10 +289,11 @@ export default function App() {
   const handleCloseModal = () => {
     if (submitting) return;
     setIsModalOpen(false);
+    setEditingSubject(null);
     setFormError('');
   };
 
-  // Create subject submit
+  // Create or Update subject submit
   const handleCreateSubject = async (e) => {
     e.preventDefault();
     if (!code.trim() || !name.trim()) {
@@ -190,18 +304,42 @@ export default function App() {
     try {
       setSubmitting(true);
       setFormError('');
-      const res = await subjectService.create({
+      const payload = {
         code: code.trim().toUpperCase(),
         name: name.trim(),
-      });
+      };
 
-      if (res && res.success) {
-        showToast(`Đã thêm môn học: ${res.data.name} (${res.data.code})`);
-        setSubjects((prev) => [res.data, ...prev]);
-        handleCloseModal();
+      if (editingSubject) {
+        const res = await subjectService.update(editingSubject.id, payload);
+        if (res && res.success) {
+          showToast(`Đã cập nhật môn học: ${res.data.name} (${res.data.code})`);
+          setSubjects((prev) =>
+            prev.map((item) =>
+              item.id === editingSubject.id
+                ? { ...item, ...res.data, document_count: res.data.document_count ?? item.document_count }
+                : item
+            )
+          );
+          if (activeSubject && activeSubject.id === editingSubject.id) {
+            setActiveSubject((prev) => ({ ...prev, ...res.data }));
+          }
+          handleCloseModal();
+        }
+      } else {
+        const res = await subjectService.create(payload);
+        if (res && res.success) {
+          showToast(`Đã thêm môn học: ${res.data.name} (${res.data.code})`);
+          setSubjects((prev) => [res.data, ...prev]);
+          handleCloseModal();
+        }
       }
     } catch (err) {
-      setFormError(err.message || 'Không thể thêm môn học. Vui lòng thử lại.');
+      setFormError(
+        err.message ||
+          (editingSubject
+            ? 'Không thể cập nhật môn học. Vui lòng thử lại.'
+            : 'Không thể thêm môn học. Vui lòng thử lại.')
+      );
     } finally {
       setSubmitting(false);
     }
@@ -257,10 +395,64 @@ export default function App() {
     setCurrentUser(null);
     setSubjects([]);
     setDocuments([]);
-    setActiveSubject(null);
-    setCurrentView('subjects');
+    navigateView('subjects');
     showToast('Đã đăng xuất tài khoản.');
   };
+
+  if (currentView === 'admin') {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col selection:bg-indigo-500 selection:text-white">
+        {toast && (
+          <div
+            className={`fixed top-5 right-5 z-50 flex items-center gap-3 px-4 py-3 rounded-2xl shadow-xl border backdrop-blur-md transition-all duration-300 animate-in fade-in slide-in-from-top-3 ${
+              toast.type === 'error'
+                ? 'bg-rose-50/95 border-rose-200 text-rose-800'
+                : 'bg-emerald-50/95 border-emerald-200 text-emerald-800'
+            }`}
+          >
+            {toast.type === 'error' ? (
+              <AlertCircle className="w-5 h-5 text-rose-600 flex-shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-5 h-5 text-emerald-600 flex-shrink-0" />
+            )}
+            <span className="text-sm font-semibold">{toast.message}</span>
+            <button
+              onClick={() => setToast(null)}
+              className="p-1 hover:bg-black/5 rounded-lg transition-colors ml-2"
+            >
+              <X className="w-4 h-4 text-slate-500" />
+            </button>
+          </div>
+        )}
+
+        <AdminRoute
+          currentUser={currentUser}
+          onOpenAdminLogin={() => openAuthModal('admin')}
+          onGoHome={() => navigateView('subjects')}
+        >
+          <AdminLayout
+            currentUser={currentUser}
+            onExitAdmin={() => navigateView('subjects')}
+            showToast={showToast}
+          />
+        </AdminRoute>
+
+        <AuthModal
+          isOpen={isAuthModalOpen}
+          initialMode={authModalMode}
+          onClose={() => setIsAuthModalOpen(false)}
+          onAuthSuccess={(user, options) => {
+            setCurrentUser(user);
+            fetchSubjects();
+            if (options?.isAdminLogin && user?.role === 'admin') {
+              navigateView('admin');
+            }
+          }}
+          showToast={showToast}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col selection:bg-indigo-500 selection:text-white">
@@ -289,142 +481,131 @@ export default function App() {
       )}
 
       {/* Top Navigation Bar */}
-      <header className="sticky top-0 z-30 bg-white/80 backdrop-blur-md border-b border-slate-200/80 shadow-xs">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-18 flex items-center justify-between">
-          {/* Logo & Navigation */}
-          <div className="flex items-center gap-6">
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+          {/* Logo */}
+          <button
+            onClick={() => {
+              setActiveSubject(null);
+              setCurrentView('subjects');
+            }}
+            className="flex items-center gap-2.5 text-left shrink-0 hover:opacity-90 transition-opacity"
+          >
+            <div className="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center text-white shadow-xs">
+              <GraduationCap className="w-5 h-5" />
+            </div>
+            <span className="text-base font-extrabold tracking-tight text-slate-900 whitespace-nowrap">
+              EduMind <span className="text-indigo-600">AI</span>
+            </span>
+          </button>
+
+          {/* Main Navigation Tabs (Single-line, never wraps) */}
+          <nav className="hidden md:flex items-center p-1 bg-slate-100/90 border border-slate-200/70 rounded-xl gap-0.5 shrink-0">
             <button
               onClick={() => {
                 setActiveSubject(null);
                 setCurrentView('subjects');
               }}
-              className="flex items-center gap-3 text-left hover:opacity-90 transition-opacity"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+                currentView === 'subjects' && !activeSubject
+                  ? 'bg-white text-indigo-600 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
             >
-              <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-indigo-600 via-indigo-500 to-sky-400 flex items-center justify-center text-white shadow-md shadow-indigo-500/20 ring-4 ring-indigo-50">
-                <GraduationCap className="w-5 h-5" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="text-lg font-extrabold tracking-tight bg-gradient-to-r from-indigo-600 to-violet-600 bg-clip-text text-transparent">
-                    EduMind AI
-                  </span>
-                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                    <Sparkles className="w-3 h-3 mr-1 text-indigo-500" />
-                    StudyAI
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-400 hidden sm:block">
-                  Trợ lý Học tập Thông minh & Tự nghiên cứu
-                </p>
-              </div>
+              <BookOpen className="w-3.5 h-3.5 shrink-0" />
+              <span>Môn học</span>
             </button>
 
-            {/* Main Navigation Tabs */}
-            <nav className="hidden md:flex items-center p-1 bg-slate-100 rounded-2xl gap-1">
-              <button
-                onClick={() => {
-                  setActiveSubject(null);
-                  setCurrentView('subjects');
-                }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                  currentView === 'subjects' && !activeSubject
-                    ? 'bg-white text-indigo-700 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <BookOpen className="w-3.5 h-3.5" />
-                <span>Môn học & Giáo trình</span>
-              </button>
+            <button
+              onClick={() => {
+                setActiveSubject(null);
+                setCurrentView('dashboard');
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+                currentView === 'dashboard'
+                  ? 'bg-white text-indigo-600 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <BarChart3 className="w-3.5 h-3.5 shrink-0" />
+              <span>Thống kê</span>
+            </button>
 
-              <button
-                onClick={() => {
-                  setActiveSubject(null);
-                  setCurrentView('dashboard');
-                }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                  currentView === 'dashboard'
-                    ? 'bg-white text-indigo-700 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <BarChart3 className="w-3.5 h-3.5" />
-                <span>Thống kê</span>
-              </button>
+            <button
+              onClick={() => {
+                setActiveSubject(null);
+                setCurrentView('planner');
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+                currentView === 'planner'
+                  ? 'bg-white text-indigo-600 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Calendar className="w-3.5 h-3.5 shrink-0" />
+              <span>Lộ trình</span>
+            </button>
 
-              <button
-                onClick={() => {
-                  setActiveSubject(null);
-                  setCurrentView('planner');
-                }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                  currentView === 'planner'
-                    ? 'bg-white text-indigo-700 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Calendar className="w-3.5 h-3.5" />
-                <span>Lộ trình Ôn thi</span>
-              </button>
+            <button
+              onClick={() => {
+                setActiveSubject(null);
+                setCurrentView('solver');
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+                currentView === 'solver'
+                  ? 'bg-white text-indigo-600 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Lightbulb className="w-3.5 h-3.5 shrink-0" />
+              <span>Giải bài AI</span>
+            </button>
 
-              <button
-                onClick={() => {
-                  setActiveSubject(null);
-                  setCurrentView('solver');
-                }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                  currentView === 'solver'
-                    ? 'bg-white text-indigo-700 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Lightbulb className="w-3.5 h-3.5" />
-                <span>Giải bài tập & Kiến thức</span>
-              </button>
+            <button
+              onClick={() => {
+                setActiveSubject(null);
+                setCurrentView('notes');
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+                currentView === 'notes'
+                  ? 'bg-white text-indigo-600 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5 shrink-0" />
+              <span>Ghi chú</span>
+            </button>
 
-              <button
-                onClick={() => {
-                  setActiveSubject(null);
-                  setCurrentView('notes');
-                }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-                  currentView === 'notes'
-                    ? 'bg-white text-indigo-700 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <FileText className="w-3.5 h-3.5" />
-                <span>Ghi chú</span>
-              </button>
-            </nav>
-          </div>
+            <button
+              onClick={() => {
+                setActiveSubject(null);
+                setCurrentView('library');
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+                currentView === 'library'
+                  ? 'bg-white text-indigo-600 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Globe className="w-3.5 h-3.5 shrink-0" />
+              <span>Cộng đồng</span>
+            </button>
 
-          {/* Action Header Button: User Profile & Add Subject */}
-          <div className="flex items-center gap-3">
-            {/* User Profile / Login */}
-            {currentUser ? (
+            {currentUser?.role === 'admin' && (
               <button
-                onClick={() => setIsProfileModalOpen(true)}
-                className="inline-flex items-center gap-2 pl-2 pr-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-2xl transition-all"
+                onClick={() => navigateView('admin')}
+                title="Trang Quản Trị hệ thống (Admin)"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap text-indigo-700 bg-indigo-50 hover:bg-indigo-100 transition-all"
               >
-                <div className="w-7 h-7 rounded-xl bg-indigo-600 text-white flex items-center justify-center text-xs font-bold">
-                  {currentUser.name?.charAt(0).toUpperCase()}
-                </div>
-                <div className="text-left hidden sm:block">
-                  <div className="text-xs font-bold leading-tight">{currentUser.name}</div>
-                  <div className="text-[10px] text-slate-400 leading-tight truncate max-w-[120px]">
-                    {currentUser.school || 'Sinh viên'}
-                  </div>
-                </div>
-              </button>
-            ) : (
-              <button
-                onClick={() => setIsAuthModalOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-indigo-600 hover:text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-xl transition-colors"
-              >
-                <User className="w-3.5 h-3.5" />
-                <span>Đăng nhập / Đăng ký</span>
+                <Shield className="w-3.5 h-3.5 shrink-0" />
+                <span>Quản trị</span>
               </button>
             )}
+          </nav>
+
+          {/* Right Utilities: NotificationBell, Refresh (icon only), User Profile */}
+          <div className="flex items-center gap-2 shrink-0">
+            <NotificationBell currentUser={currentUser} showToast={showToast} />
 
             <button
               onClick={() =>
@@ -434,7 +615,7 @@ export default function App() {
               }
               disabled={loadingSubjects || loadingDocs}
               title="Làm mới dữ liệu"
-              className="p-2.5 rounded-xl border border-slate-200 text-slate-600 hover:text-indigo-600 hover:bg-slate-50 hover:border-slate-300 transition-all active:scale-95 disabled:opacity-50"
+              className="p-2 rounded-xl border border-slate-200 bg-white text-slate-600 hover:text-indigo-600 hover:bg-slate-50 transition-colors disabled:opacity-50"
             >
               <RefreshCw
                 className={`w-4 h-4 ${
@@ -445,26 +626,46 @@ export default function App() {
               />
             </button>
 
-            {!activeSubject && currentView === 'subjects' && (
+            {currentUser ? (
               <button
-                onClick={handleOpenModal}
-                className="inline-flex items-center gap-2 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white font-semibold rounded-xl shadow-sm shadow-indigo-600/30 hover:shadow-indigo-600/50 transition-all duration-200 active:scale-95 text-xs sm:text-sm"
+                onClick={() => setIsProfileModalOpen(true)}
+                className="inline-flex items-center gap-2 pl-1.5 pr-3 py-1 bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-900 rounded-xl transition-colors"
               >
-                <Plus className="w-4 h-4" />
-                <span>Thêm Môn Học</span>
+                <div className="w-7 h-7 rounded-lg bg-indigo-600 text-white flex items-center justify-center text-xs font-bold overflow-hidden shrink-0">
+                  {resolveAvatarUrl(currentUser.avatar) ? (
+                    <img
+                      src={resolveAvatarUrl(currentUser.avatar)}
+                      alt={currentUser.name}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    currentUser.name?.charAt(0).toUpperCase()
+                  )}
+                </div>
+                <span className="text-xs font-semibold text-slate-800 hidden sm:inline whitespace-nowrap max-w-[130px] truncate">
+                  {currentUser.name}
+                </span>
+              </button>
+            ) : (
+              <button
+                onClick={() => openAuthModal('login')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl whitespace-nowrap transition-colors"
+              >
+                <User className="w-3.5 h-3.5" />
+                <span>Đăng nhập</span>
               </button>
             )}
           </div>
         </div>
 
-        {/* Mobile secondary navigation */}
-        <div className="flex md:hidden items-center justify-around px-4 py-2 border-t border-slate-100 bg-slate-50/50 text-xs font-bold text-slate-600">
+        {/* Mobile secondary navigation (Single-line scrollable) */}
+        <div className="flex md:hidden items-center gap-1 px-3 py-2 border-t border-slate-100 bg-white overflow-x-auto no-scrollbar text-xs font-semibold text-slate-600">
           <button
             onClick={() => {
               setActiveSubject(null);
               setCurrentView('subjects');
             }}
-            className={`py-1 ${currentView === 'subjects' && !activeSubject ? 'text-indigo-600 font-extrabold' : ''}`}
+            className={`px-3 py-1.5 rounded-lg whitespace-nowrap ${currentView === 'subjects' && !activeSubject ? 'bg-indigo-50 text-indigo-600 font-bold' : ''}`}
           >
             Môn học
           </button>
@@ -473,7 +674,7 @@ export default function App() {
               setActiveSubject(null);
               setCurrentView('dashboard');
             }}
-            className={`py-1 ${currentView === 'dashboard' ? 'text-indigo-600 font-extrabold' : ''}`}
+            className={`px-3 py-1.5 rounded-lg whitespace-nowrap ${currentView === 'dashboard' ? 'bg-indigo-50 text-indigo-600 font-bold' : ''}`}
           >
             Thống kê
           </button>
@@ -482,28 +683,45 @@ export default function App() {
               setActiveSubject(null);
               setCurrentView('planner');
             }}
-            className={`py-1 ${currentView === 'planner' ? 'text-indigo-600 font-extrabold' : ''}`}
+            className={`px-3 py-1.5 rounded-lg whitespace-nowrap ${currentView === 'planner' ? 'bg-indigo-50 text-indigo-600 font-bold' : ''}`}
           >
-            Lộ trình học
+            Lộ trình
           </button>
           <button
             onClick={() => {
               setActiveSubject(null);
               setCurrentView('solver');
             }}
-            className={`py-1 ${currentView === 'solver' ? 'text-indigo-600 font-extrabold' : ''}`}
+            className={`px-3 py-1.5 rounded-lg whitespace-nowrap ${currentView === 'solver' ? 'bg-indigo-50 text-indigo-600 font-bold' : ''}`}
           >
-            Giải bài tập
+            Giải bài AI
           </button>
           <button
             onClick={() => {
               setActiveSubject(null);
               setCurrentView('notes');
             }}
-            className={`py-1 ${currentView === 'notes' ? 'text-indigo-600 font-extrabold' : ''}`}
+            className={`px-3 py-1.5 rounded-lg whitespace-nowrap ${currentView === 'notes' ? 'bg-indigo-50 text-indigo-600 font-bold' : ''}`}
           >
             Ghi chú
           </button>
+          <button
+            onClick={() => {
+              setActiveSubject(null);
+              setCurrentView('library');
+            }}
+            className={`px-3 py-1.5 rounded-lg whitespace-nowrap ${currentView === 'library' ? 'bg-indigo-50 text-indigo-600 font-bold' : ''}`}
+          >
+            Cộng đồng
+          </button>
+          {currentUser?.role === 'admin' && (
+            <button
+              onClick={() => navigateView('admin')}
+              className="px-3 py-1.5 rounded-lg whitespace-nowrap text-indigo-700 bg-indigo-50 font-bold"
+            >
+              Quản trị
+            </button>
+          )}
         </div>
       </header>
 
@@ -538,6 +756,14 @@ export default function App() {
                 </div>
 
                 <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleOpenEditModal(activeSubject)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border border-slate-200 bg-white text-slate-700 hover:text-indigo-600 hover:border-indigo-200 hover:bg-indigo-50 transition-colors"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Chỉnh sửa</span>
+                  </button>
                   <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 text-slate-700">
                     <FileText className="w-4 h-4 text-indigo-600" />
                     <span>{documents.length} tài liệu giáo trình</span>
@@ -637,116 +863,158 @@ export default function App() {
           /* ================= VIEW 3: PROBLEM SOLVER & EXPLAINER ================= */
           <AIProblemSolver subjects={subjects} showToast={showToast} />
         ) : currentView === 'dashboard' ? (
-          <Dashboard showToast={showToast} />
+          <Dashboard
+            showToast={showToast}
+            onStartQuiz={() => {
+              if (subjects.length > 0) {
+                setCurrentView('subjects');
+                setActiveSubject(subjects[0]);
+                setTimeout(() => setActiveTab('quiz'), 0);
+              } else {
+                navigateView('subjects');
+              }
+            }}
+          />
         ) : currentView === 'notes' ? (
           <Notes subjects={subjects} showToast={showToast} />
+        ) : currentView === 'library' ? (
+          <CommunityLibrary
+            currentUser={currentUser}
+            subjects={subjects}
+            onOpenAuth={openAuthModal}
+            onSavedToSubject={fetchSubjects}
+            showToast={showToast}
+          />
         ) : (
           /* ================= VIEW 4: SUBJECTS LIST VIEW ================= */
-          <div>
-            {/* Banner Section */}
-            <div className="relative overflow-hidden rounded-3xl bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-6 sm:p-10 mb-8 shadow-xl">
-              <div className="relative z-10 max-w-2xl">
-                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/20 border border-indigo-400/30 text-indigo-300 text-xs font-medium mb-3">
-                  <BookOpen className="w-3.5 h-3.5" /> Trợ lý Học tập & Tự nghiên cứu
-                </div>
-                <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white mb-2">
-                  Chào mừng bạn đến với EduMind AI
+          <div className="space-y-6">
+            {/* Personalized Light Page Header */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200/80">
+              <div>
+                <h1 className="text-2xl font-extrabold tracking-tight text-slate-900">
+                  {currentUser?.name
+                    ? `Chào ${currentUser.name.trim().split(/\s+/).slice(-1)[0]}, sẵn sàng ôn thi chưa?`
+                    : 'Chào mừng đến với EduMind AI'}
                 </h1>
-                <p className="text-slate-300 text-sm sm:text-base leading-relaxed">
-                  Quản lý môn học, tải tài liệu giáo trình để AI tóm tắt bài giảng, giải bài tập từng bước, lập kế hoạch ôn thi và luyện trắc nghiệm thông minh.
+                <p className="mt-1 text-sm text-slate-500">
+                  Bạn đang có <strong className="text-slate-700">{subjects.length}</strong> môn học,{' '}
+                  <strong className="text-slate-700">{totalAllDocuments}</strong> tài liệu giáo trình
+                  {currentUser && (
+                    <>
+                      {' '}và{' '}
+                      <button
+                        type="button"
+                        onClick={() => setCurrentView('planner')}
+                        className={`font-semibold underline decoration-dotted underline-offset-2 ${
+                          upcomingDeadlineCount > 0 ? 'text-amber-600 hover:text-amber-700' : 'text-indigo-600 hover:text-indigo-700'
+                        }`}
+                      >
+                        {upcomingDeadlineCount} kế hoạch sắp đến hạn
+                      </button>
+                    </>
+                  )}
+                  .
                 </p>
-
-                {/* Quick Shortcuts */}
-                <div className="flex flex-wrap items-center gap-3 mt-5">
-                  <button
-                    onClick={() => setCurrentView('planner')}
-                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold backdrop-blur-md transition-all"
-                  >
-                    <Calendar className="w-3.5 h-3.5 text-indigo-400" /> Lập lộ trình ôn thi
-                  </button>
-                  <button
-                    onClick={() => setCurrentView('solver')}
-                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold backdrop-blur-md transition-all"
-                  >
-                    <Lightbulb className="w-3.5 h-3.5 text-amber-400" /> Giải thích kiến thức
-                  </button>
-                </div>
               </div>
-              <div className="absolute right-0 bottom-0 translate-x-10 translate-y-10 opacity-15 pointer-events-none">
-                <GraduationCap className="w-80 h-80 text-white" />
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  onClick={() => setCurrentView('planner')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap transition-colors"
+                >
+                  <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>Lập lộ trình</span>
+                </button>
+                <button
+                  onClick={() => setCurrentView('solver')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold whitespace-nowrap transition-colors"
+                >
+                  <Lightbulb className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>Giải bài AI</span>
+                </button>
               </div>
             </div>
 
             {/* Quick Stats Summary Bar */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-8">
-              <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
                   <BookOpen className="w-5 h-5" />
                 </div>
                 <div>
                   <div className="text-lg font-extrabold text-slate-900">{subjects.length}</div>
-                  <div className="text-xs text-slate-400 font-medium">Môn học đang theo dõi</div>
+                  <div className="text-xs text-slate-500 font-medium">Môn học</div>
                 </div>
               </div>
 
-              <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center">
+              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
                   <FileText className="w-5 h-5" />
                 </div>
                 <div>
                   <div className="text-lg font-extrabold text-slate-900">{totalAllDocuments}</div>
-                  <div className="text-xs text-slate-400 font-medium">Tài liệu đã lưu trữ</div>
+                  <div className="text-xs text-slate-500 font-medium">Tài liệu giáo trình</div>
                 </div>
               </div>
 
-              <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
+              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
                   <Award className="w-5 h-5" />
                 </div>
                 <div>
-                  <div className="text-lg font-extrabold text-slate-900">Quiz & Flashcard</div>
-                  <div className="text-xs text-slate-400 font-medium">Chế độ ôn thi AI</div>
+                  <div className="text-sm font-bold text-slate-900">Quiz & Flashcard</div>
+                  <div className="text-xs text-slate-500 font-medium">Ôn thi thông minh</div>
                 </div>
               </div>
 
-              <div className="bg-white p-4 rounded-2xl border border-slate-200/80 shadow-xs flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center">
+              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
                   <Calendar className="w-5 h-5" />
                 </div>
                 <div>
-                  <div className="text-lg font-extrabold text-slate-900">Lộ trình AI</div>
-                  <div className="text-xs text-slate-400 font-medium">Kế hoạch cá nhân hóa</div>
+                  <div className="text-sm font-bold text-slate-900">Lộ trình AI</div>
+                  <div className="text-xs text-slate-500 font-medium">Kế hoạch cá nhân</div>
                 </div>
               </div>
             </div>
 
-            {/* Toolbar: Stats & Search Filter */}
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 mb-6">
+            {/* Toolbar: Subject Count, Search Box & Add Subject Button */}
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
               <div className="flex items-center gap-2">
-                <h2 className="text-lg font-bold text-slate-800">Danh sách môn học</h2>
-                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-indigo-100 text-indigo-700">
+                <h2 className="text-base font-bold text-slate-900">Danh sách môn học</h2>
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700 border border-indigo-100">
                   {filteredSubjects.length} / {subjects.length}
                 </span>
               </div>
 
-              {/* Search Box */}
-              <div className="relative w-full sm:w-72">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Tìm kiếm mã hoặc tên môn..."
-                  className="w-full pl-10 pr-4 py-2 bg-white border border-slate-200 rounded-xl text-sm placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500 transition-all shadow-xs"
-                />
-                {searchQuery && (
-                  <button
-                    onClick={() => setSearchQuery('')}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-600 rounded-md"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                )}
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                {/* Search Box */}
+                <div className="relative w-full sm:w-64">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Tìm kiếm mã hoặc tên môn..."
+                    className="w-full pl-10 pr-8 py-2 bg-white border border-slate-200 rounded-xl text-sm placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all shadow-xs"
+                  />
+                  {searchQuery && (
+                    <button
+                      onClick={() => setSearchQuery('')}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-600 rounded-md"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Add Subject Button (Moved from Header) */}
+                <button
+                  onClick={handleOpenModal}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white font-semibold rounded-xl shadow-xs transition-all text-sm whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>Thêm môn học</span>
+                </button>
               </div>
             </div>
 
@@ -817,56 +1085,79 @@ export default function App() {
             {/* Subject Cards Grid */}
             {!loadingSubjects && filteredSubjects.length > 0 && (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-                {filteredSubjects.map((sub) => (
-                  <div
-                    key={sub.id}
-                    onClick={() => setActiveSubject(sub)}
-                    className="group relative bg-white border border-slate-200/90 hover:border-indigo-400 rounded-3xl p-5 shadow-xs hover:shadow-lg hover:-translate-y-0.5 transition-all duration-200 flex flex-col justify-between cursor-pointer"
-                  >
-                    <div>
-                      {/* Top: Subject Code & Action */}
-                      <div className="flex items-start justify-between gap-3 mb-3">
-                        <span className="inline-flex items-center px-3 py-1 rounded-xl text-xs font-bold tracking-wider bg-indigo-50 text-indigo-700 border border-indigo-100 group-hover:bg-indigo-600 group-hover:text-white transition-colors duration-200">
-                          {sub.code}
-                        </span>
+                {filteredSubjects.map((sub) => {
+                  const accent = getSubjectAccent(sub.code);
+                  return (
+                    <div
+                      key={sub.id}
+                      onClick={() => setActiveSubject(sub)}
+                      className="group relative overflow-hidden bg-white border border-slate-200 hover:border-indigo-300 rounded-2xl shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 flex flex-col justify-between cursor-pointer"
+                    >
+                      {/* Top Color Accent Strip */}
+                      <div className={`h-1.5 w-full ${accent.bar}`} />
 
-                        {/* Delete action button */}
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSubjectToDelete(sub);
-                          }}
-                          disabled={deletingId === sub.id}
-                          title="Xóa môn học"
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
-                        >
-                          {deletingId === sub.id ? (
-                            <Loader2 className="w-4 h-4 animate-spin text-rose-600" />
-                          ) : (
-                            <Trash2 className="w-4 h-4" />
-                          )}
-                        </button>
+                      <div className="p-5 flex-1 flex flex-col justify-between">
+                        <div>
+                          {/* Top: Subject Code & Actions */}
+                          <div className="flex items-start justify-between gap-3 mb-3">
+                            <span
+                              className={`inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-bold tracking-wider border ${accent.badge}`}
+                            >
+                              {sub.code}
+                            </span>
+
+                            {/* Edit & Delete action buttons */}
+                            <div className="flex items-center gap-1 opacity-75 group-hover:opacity-100 transition-opacity">
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenEditModal(sub);
+                                }}
+                                title="Chỉnh sửa môn học"
+                                className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 transition-colors"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSubjectToDelete(sub);
+                                }}
+                                disabled={deletingId === sub.id}
+                                title="Xóa môn học"
+                                className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                              >
+                                {deletingId === sub.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-600" />
+                                ) : (
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Subject Name */}
+                          <h3 className="text-base font-bold text-slate-900 group-hover:text-indigo-600 transition-colors line-clamp-2 mb-2">
+                            {sub.name}
+                          </h3>
+                        </div>
+
+                        {/* Footer Info: Document count & CTA */}
+                        <div className="pt-4 mt-4 border-t border-slate-100 flex items-center justify-between text-xs">
+                          <div className="flex items-center gap-1.5 font-medium text-slate-600">
+                            <FileText className={`w-3.5 h-3.5 ${accent.icon}`} />
+                            <span>{sub.document_count || 0} tài liệu</span>
+                          </div>
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-50 group-hover:bg-indigo-600 text-slate-700 group-hover:text-white font-semibold transition-colors">
+                            <span>Vào học</span>
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          </span>
+                        </div>
                       </div>
-
-                      {/* Subject Name */}
-                      <h3 className="text-base font-bold text-slate-900 group-hover:text-indigo-600 transition-colors line-clamp-2 mb-2">
-                        {sub.name}
-                      </h3>
                     </div>
-
-                    {/* Footer Info: Document count & Created date */}
-                    <div className="pt-4 mt-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
-                      <div className="flex items-center gap-1.5 font-medium text-slate-600">
-                        <FileText className="w-3.5 h-3.5 text-indigo-500" />
-                        <span>{sub.document_count || 0} tài liệu</span>
-                      </div>
-                      <div className="flex items-center gap-1 text-slate-400 group-hover:text-indigo-600 font-semibold transition-colors">
-                        <span>Vào học phần</span>
-                        <ChevronRight className="w-3.5 h-3.5" />
-                      </div>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -889,7 +1180,7 @@ export default function App() {
                   <BookOpen className="w-4 h-4" />
                 </div>
                 <h3 className="text-base font-bold text-slate-900">
-                  Thêm Môn Học Mới
+                  {editingSubject ? 'Chỉnh Sửa Môn Học' : 'Thêm Môn Học Mới'}
                 </h3>
               </div>
               <button
@@ -958,7 +1249,13 @@ export default function App() {
                   className="inline-flex items-center gap-2 px-5 py-2 bg-indigo-600 hover:bg-indigo-700 active:bg-indigo-800 text-white text-sm font-semibold rounded-xl shadow-sm hover:shadow transition-all disabled:opacity-60"
                 >
                   {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                  <span>{submitting ? 'Đang lưu...' : 'Lưu môn học'}</span>
+                  <span>
+                    {submitting
+                      ? 'Đang lưu...'
+                      : editingSubject
+                      ? 'Cập nhật môn học'
+                      : 'Lưu môn học'}
+                  </span>
                 </button>
               </div>
             </form>
@@ -1012,13 +1309,17 @@ export default function App() {
         </div>
       )}
 
-      {/* Auth Modal (Đăng nhập / Đăng ký) */}
+      {/* Auth Modal (Đăng nhập / Đăng ký / Admin) */}
       <AuthModal
         isOpen={isAuthModalOpen}
+        initialMode={authModalMode}
         onClose={() => setIsAuthModalOpen(false)}
-        onAuthSuccess={(user) => {
+        onAuthSuccess={(user, options) => {
           setCurrentUser(user);
           fetchSubjects();
+          if (options?.isAdminLogin && user?.role === 'admin') {
+            navigateView('admin');
+          }
         }}
         showToast={showToast}
       />
@@ -1032,6 +1333,9 @@ export default function App() {
         onLogout={handleLogout}
         showToast={showToast}
       />
+
+      {/* Đồng hồ tập trung Pomodoro nổi góc phải */}
+      <PomodoroWidget showToast={showToast} />
 
       {/* Footer */}
       <footer className="mt-auto py-6 border-t border-slate-200/80 bg-white text-center text-xs text-slate-400">
